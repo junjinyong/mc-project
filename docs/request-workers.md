@@ -56,4 +56,4 @@ cmp obj/one-73.bin obj/four-73.bin
 ./run.sh -v -n 128 --seed 17 -o obj/four-128.bin
 ```
 
-The historical timings are summarized in `obj/validation/historical-runs.tsv`. To repeat the kernel checks on one GPU, run `bash docs/validation/check-kernels.sh` on a compute node and then `CUDA_VISIBLE_DEVICES="" obj/validation/gpu-check compare-cpu window`.
+The historical timings are summarized in [the historical run table](validation/historical-runs.tsv). To repeat the kernel checks on one GPU, run `bash docs/validation/check-kernels.sh` on a compute node and then `CUDA_VISIBLE_DEVICES="" obj/validation/gpu-check compare-cpu window`.

@@ -1,0 +1,105 @@
+Implementation commit c0bf31fd2638eb3ec4ea058420029776f0afa9ad
+Executable SHA-256 c6f58278fc2da717e66bdc9f61f8e08ec26b1719adc5f28da322c25ed11c344a
+Default launcher: two nodes, four RTX 3090 GPUs per node, caps 32/32.
+
+Seed 42
+Command: ./run.sh -v -n 1024 --seed 42 -o /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-42-a6FrmW/outputs.bin
+
+salloc: Pending job allocation 100121
+salloc: job 100121 queued and waiting for resources
+salloc: job 100121 has been allocated resources
+salloc: Granted job allocation 100121
+
+=============================================
+ Model
+---------------------------------------------
+ Validation: ON
+ Warm-up: OFF
+ Max decode tokens: 8
+ Number of sequences: 1024
+ Output binary path: /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-42-a6FrmW/outputs.bin
+=============================================
+
+Initializing inputs and parameters...Done!
+Generating sequences (prefill + decode)...Done!
+Elapsed time: 1.584180 (sec)
+Throughput: 646.391397 (sequences/sec)
+Finalizing...Done!
+Saving outputs to /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-42-a6FrmW/outputs.bin...Done!
+Validating...
+Validation max abs diff: 1.65557
+Validation mean abs diff: 0.000383586
+Validation: PASSED!
+Weighted E2E latency: 181.294504 (ms)
+Grading E2E latency: 181.294504 (ms)
+Mismatched requests: 0/1024
+Model load time: 14.087760 (sec)
+salloc: Relinquishing job allocation 100121
+
+Seed 73
+Command: ./run.sh -v -n 1024 --seed 73 -o /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-73-WKQjAU/outputs.bin
+
+salloc: Pending job allocation 100127
+salloc: job 100127 queued and waiting for resources
+salloc: job 100127 has been allocated resources
+salloc: Granted job allocation 100127
+
+=============================================
+ Model
+---------------------------------------------
+ Validation: ON
+ Warm-up: OFF
+ Max decode tokens: 8
+ Number of sequences: 1024
+ Output binary path: /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-73-WKQjAU/outputs.bin
+=============================================
+
+Initializing inputs and parameters...Done!
+Generating sequences (prefill + decode)...Done!
+Elapsed time: 1.590514 (sec)
+Throughput: 643.816938 (sequences/sec)
+Finalizing...Done!
+Saving outputs to /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-73-WKQjAU/outputs.bin...Done!
+Validating...
+Validation max abs diff: 1.65559
+Validation mean abs diff: 0.000383579
+Validation: PASSED!
+Weighted E2E latency: 191.062660 (ms)
+Grading E2E latency: 191.062660 (ms)
+Mismatched requests: 0/1024
+Model load time: 13.540752 (sec)
+salloc: Relinquishing job allocation 100127
+
+Seed 1352393831
+Command: ./run.sh -v -n 1024 --seed 1352393831 -o /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-1352393831-oqjVAh/outputs.bin
+
+salloc: Pending job allocation 100132
+salloc: job 100132 queued and waiting for resources
+salloc: job 100132 has been allocated resources
+salloc: Granted job allocation 100132
+
+=============================================
+ Model
+---------------------------------------------
+ Validation: ON
+ Warm-up: OFF
+ Max decode tokens: 8
+ Number of sequences: 1024
+ Output binary path: /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-1352393831-oqjVAh/outputs.bin
+=============================================
+
+Initializing inputs and parameters...Done!
+Generating sequences (prefill + decode)...Done!
+Elapsed time: 1.574795 (sec)
+Throughput: 650.243536 (sequences/sec)
+Finalizing...Done!
+Saving outputs to /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-1352393831-oqjVAh/outputs.bin...Done!
+Validating...
+Validation max abs diff: 1.65559
+Validation mean abs diff: 0.000375013
+Validation: PASSED!
+Weighted E2E latency: 186.237176 (ms)
+Grading E2E latency: 186.237176 (ms)
+Mismatched requests: 0/1024
+Model load time: 13.499849 (sec)
+salloc: Relinquishing job allocation 100132

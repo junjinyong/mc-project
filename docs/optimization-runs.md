@@ -1,6 +1,20 @@
 # Eight-GPU optimization experiments
 
-Use one MPI rank per RTX 3090, two nodes, 1,024 requests, validation on and warm-up off for full-workload comparisons. The fixed starting implementation is `40857b3`. Compact run records are in `obj/benchmarks/runs/<label>-*/result.json`; reproduce a row with `python3 docs/validation/benchmark.py run LABEL --nodes 2 --gpus 4 --seed SEED` after building its snapshot. Unless specified, the worker and prefill caps are both 16.
+Use one MPI rank per RTX 3090, two nodes, 1,024 requests, validation on and warm-up off for full-workload comparisons. The fixed starting implementation is `40857b3`. Compact run records are in `obj/benchmarks/runs/<label>-*/result.json`; reproduce a row with `python3 docs/validation/benchmark.py run LABEL --nodes 2 --gpus 4 --seed SEED` after building its snapshot. Add `--batch 32` for rows marked 32/32, or the indicated cap for other settings. The benchmark tool uses 16/16 unless overridden.
+
+## Final default-launcher validation
+
+The frozen implementation at `c0bf31f` was rebuilt on a compute node from its Git revision. All three runs used the same executable, two nodes with four GPUs each, one rank per GPU, caps 32/32, validation on and warm-up off. The held-out seed was drawn after freezing the inference changes and before running the final series. The component suite passed 20 GPU groups and four CPU fallback checks.
+
+| Seed | Weighted and grading E2E (ms) | Mismatches | Requests/s | Slurm job |
+| --- | ---: | ---: | ---: | ---: |
+| 42 | 181.295 | 0/1,024 | 646.39 | 100121 |
+| 73 | 191.063 | 0/1,024 | 643.82 | 100127 |
+| 1352393831 | 186.237 | 0/1,024 | 650.24 | 100132 |
+
+Build with `make -j4` on a compute node. From the login node, run `./run.sh -v -n 1024 --seed SEED` at this revision for each seed above. The archived runs supplied a unique output path with `-o` for cleanup after validation. [Evaluator logs and binary fingerprint](validation/evaluation-c0bf31f.txt)
+
+## Development runs
 
 | Snapshot | Seed | Weighted E2E (ms) | Mismatches | Requests/s |
 | --- | ---: | ---: | ---: | ---: |

@@ -75,7 +75,7 @@ cmp obj/decode8.bin obj/packed8.bin
 ./run.sh -v -n 1024 -o obj/grading-42.bin
 ```
 
-Historical evaluator results are consolidated in `obj/validation/historical-runs.tsv`. Selected default-run logs remain in `obj/validation/batching/`. The commands above regenerate comparison outputs.
+Historical evaluator results are consolidated in [the historical run table](validation/historical-runs.tsv). Selected default-run logs remain in `obj/validation/batching/`. The commands above regenerate comparison outputs.
 
 ## Benchmark preparation check
 
