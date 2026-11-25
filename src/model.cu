@@ -7,11 +7,17 @@
 #include <utility>
 
 PhiTinyMoEModel::PhiTinyMoEModel(const std::string& model_file)
-    : loader_(model_file),
-      embeddings_(loader_.load("model.embed_tokens.weight")),
-      final_norm_weight_(loader_.load("model.norm.weight")),
-      final_norm_bias_(loader_.load("model.norm.bias")),
-      lm_head_(loader_, "lm_head.weight", "lm_head.bias") {
+    : loader_(model_file) {
+    // Only rank 0 currently executes inference. Give it the single model replica.
+    int initialized = 0, rank = 0;
+    MPI_Initialized(&initialized);
+    if (initialized) MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    if (rank != 0) return;
+
+    embeddings_ = loader_.load_weight("model.embed_tokens.weight");
+    final_norm_weight_ = loader_.load_weight("model.norm.weight");
+    final_norm_bias_ = loader_.load_weight("model.norm.bias");
+    lm_head_ = Linear(loader_, "lm_head.weight", "lm_head.bias");
     layers_.reserve(mc26::NUM_LAYERS);
     for (std::size_t i = 0; i < mc26::NUM_LAYERS; ++i) layers_.emplace_back(loader_, i);
 }

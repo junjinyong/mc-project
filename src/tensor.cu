@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 bool cuda_ops::available() {
     static const bool present = [] {
@@ -19,6 +20,28 @@ bool cuda_ops::available() {
         return count > 0;
     }();
     return present;
+}
+
+struct ModelWeight::Storage {
+    explicit Storage(const Tensor& values) : buffer(values.size()) {
+        cuda_ops::check(cudaGetDevice(&device), "cudaGetDevice for weight");
+        buffer.upload(values.data());
+    }
+    cuda_ops::DeviceBuffer<float> buffer;
+    int device = 0;
+};
+
+ModelWeight::ModelWeight(Tensor values) : host_(std::move(values)) {
+    if (host_.size() && cuda_ops::available()) storage_ = std::make_shared<Storage>(host_);
+}
+
+ModelWeight::operator TensorInput() const {
+    if (storage_) {
+        int current_device;
+        cuda_ops::check(cudaGetDevice(&current_device), "cudaGetDevice for weight");
+        if (storage_->device == current_device) return {host_, storage_->buffer.get()};
+    }
+    return host_;
 }
 
 Tensor::Tensor(std::vector<std::size_t> shape) : shape_(std::move(shape)) {
@@ -66,6 +89,20 @@ void Tensor::fill(float value) { std::fill(data_.begin(), data_.end(), value); }
 namespace tensor_ops {
 
 namespace {
+// Ordinary inputs are staged for this call. Parameters on this device are borrowed.
+class DeviceInput {
+public:
+    explicit DeviceInput(TensorInput input)
+        : staging_(input.device_data ? 0 : input.host.size()),
+          data_(input.device_data ? input.device_data : staging_.get()) {
+        if (!input.device_data) staging_.upload(input.host.data());
+    }
+    const float* get() const { return data_; }
+private:
+    cuda_ops::DeviceBuffer<float> staging_;
+    const float* data_;
+};
+
 constexpr unsigned tile = 16;
 
 constexpr unsigned threads = 256;
@@ -84,13 +121,13 @@ __global__ void pointwise_kernel(const float* a, const float* b, float* out,
 }
 
 template<Pointwise op>
-void pointwise(const Tensor& a, const Tensor* b, Tensor& out) {
+void pointwise(const Tensor& a, TensorInput b, Tensor& out) {
     if (!a.size()) return;
-    cuda_ops::DeviceBuffer<float> da(a.size()), db(b ? b->size() : 0), dc(out.size());
+    cuda_ops::DeviceBuffer<float> da(a.size()), dc(out.size());
+    DeviceInput db(b);
     da.upload(a.data());
-    if (b) db.upload(b->data());
     pointwise_kernel<op><<<(a.size() + threads - 1) / threads, threads>>>(
-        da.get(), db.get(), dc.get(), a.size(), b ? b->size() : 0);
+        da.get(), db.get(), dc.get(), a.size(), b.host.size());
     cuda_ops::check(cudaGetLastError(), "pointwise_kernel");
     dc.download(out.data());
 }
@@ -190,7 +227,8 @@ __global__ void argmax_kernel(const float* logits, int n, int* output) {
 }
 }
 
-Tensor gather_rows(const Tensor& table, const std::vector<std::size_t>& ids) {
+Tensor gather_rows(TensorInput source, const std::vector<std::size_t>& ids) {
+    const Tensor& table = source.host;
     if (table.ndim() != 2 || std::any_of(ids.begin(), ids.end(),
             [&](auto row) { return row >= table.size(0); }))
         throw std::invalid_argument("gather row index");
@@ -198,9 +236,9 @@ Tensor gather_rows(const Tensor& table, const std::vector<std::size_t>& ids) {
     Tensor out({ids.size(), width});
     if (!out.size()) return out;
     if (cuda_ops::available()) {
-        cuda_ops::DeviceBuffer<float> values(table.size()), result(out.size());
+        DeviceInput values(source);
+        cuda_ops::DeviceBuffer<float> result(out.size());
         cuda_ops::DeviceBuffer<std::size_t> indices(ids.size());
-        values.upload(table.data());
         indices.upload(ids.data());
         gather_kernel<<<(out.size()+threads-1)/threads,threads>>>(values.get(), indices.get(),
             result.get(), out.size(), width);
@@ -233,7 +271,8 @@ static inline float accurate_exp(float x) {
     return static_cast<float>(std::exp(static_cast<double>(x)));
 }
 
-void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c) {
+void matmul_transposed(const Tensor& a, TensorInput weights, Tensor& c) {
+    const Tensor& b = weights.host;
     const std::size_t m = a.size(0), k = a.size(1), n = b.size(0);
     if (a.ndim() != 2 || b.ndim() != 2 || c.ndim() != 2 ||
         b.size(1) != k || c.size(0) != m || c.size(1) != n)
@@ -241,9 +280,9 @@ void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c) {
     if (!m || !n) return;
     if (cuda_ops::available() && m <= 65535UL * tile) {
         if (&c == &a || &c == &b) c.zero();  // Match the starter's in-place behavior.
-        cuda_ops::DeviceBuffer<float> da(a.size()), db(b.size()), dc(c.size());
+        DeviceInput db(weights);
+        cuda_ops::DeviceBuffer<float> da(a.size()), dc(c.size());
         da.upload(a.data());
-        db.upload(b.data());
         const dim3 grid((n + tile - 1) / tile, (m + tile - 1) / tile);
         matmul_transposed_kernel<<<grid, dim3(tile, tile)>>>(da.get(), db.get(), dc.get(), m, n, k);
         cuda_ops::check(cudaGetLastError(), "matmul_transposed_kernel");
@@ -263,43 +302,45 @@ void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c) {
 
 void add_inplace(Tensor& a, const Tensor& b) {
     if (a.size() != b.size()) throw std::invalid_argument("add shape");
-    if (cuda_ops::available()) return pointwise<Pointwise::add>(a, &b, a);
+    if (cuda_ops::available()) return pointwise<Pointwise::add>(a, b, a);
 #pragma omp parallel for
     for (long long i = 0; i < static_cast<long long>(a.size()); ++i) a[i] += b[i];
 }
 
-void add_bias_inplace(Tensor& a, const Tensor& bias) {
+void add_bias_inplace(Tensor& a, TensorInput parameter) {
+    const Tensor& bias = parameter.host;
     if (bias.ndim() != 1 || a.size(a.ndim() - 1) != bias.size(0)) throw std::invalid_argument("bias shape");
     const std::size_t h = bias.size(0);
-    if (cuda_ops::available()) return pointwise<Pointwise::bias>(a, &bias, a);
+    if (cuda_ops::available()) return pointwise<Pointwise::bias>(a, parameter, a);
 #pragma omp parallel for
     for (long long i = 0; i < static_cast<long long>(a.size()); ++i) a[i] += bias[i % h];
 }
 
 void mul(const Tensor& a, const Tensor& b, Tensor& c) {
     if (a.size() != b.size() || c.size() != a.size()) throw std::invalid_argument("mul shape");
-    if (cuda_ops::available()) return pointwise<Pointwise::mul>(a, &b, c);
+    if (cuda_ops::available()) return pointwise<Pointwise::mul>(a, b, c);
 #pragma omp parallel for
     for (long long i = 0; i < static_cast<long long>(a.size()); ++i) c[i] = a[i] * b[i];
 }
 
 void silu(const Tensor& x, Tensor& y) {
     if (x.size() != y.size()) throw std::invalid_argument("silu shape");
-    if (cuda_ops::available()) return pointwise<Pointwise::silu>(x, nullptr, y);
+    if (cuda_ops::available()) return pointwise<Pointwise::silu>(x, Tensor{}, y);
 #pragma omp parallel for
     for (long long i = 0; i < static_cast<long long>(x.size()); ++i) y[i] = x[i] / (1.0f + accurate_exp(-x[i]));
 }
 
-void layer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias, float eps, Tensor& y) {
+void layer_norm(const Tensor& x, TensorInput scale, TensorInput shift, float eps, Tensor& y) {
+    const Tensor& weight = scale.host;
+    const Tensor& bias = shift.host;
     const std::size_t h = x.size(x.ndim() - 1);
     if (weight.size() != h || bias.size() != h || y.size() != x.size()) throw std::invalid_argument("layer norm shape");
     if (!x.size()) return;
     const std::size_t rows = x.size() / h;
     if (cuda_ops::available()) {
-        cuda_ops::DeviceBuffer<float> dx(x.size()), dw(h), db(h), dy(y.size());
+        DeviceInput dw(scale), db(shift);
+        cuda_ops::DeviceBuffer<float> dx(x.size()), dy(y.size());
         dx.upload(x.data());
-        dw.upload(weight.data());
-        db.upload(bias.data());
         layer_norm_kernel<<<rows, threads>>>(dx.get(), dw.get(), db.get(), h, eps, dy.get());
         cuda_ops::check(cudaGetLastError(), "layer_norm_kernel");
         dy.download(y.data());

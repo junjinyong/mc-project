@@ -48,8 +48,8 @@ static inline float accurate_exp(float x) {
 }
 
 Linear::Linear(const ModelLoader& loader, const std::string& weight, const std::string& bias)
-    : weight_(loader.load(weight)) {
-    if (!bias.empty() && loader.has(bias)) bias_ = loader.load(bias);
+    : weight_(loader.load_weight(weight)) {
+    if (!bias.empty() && loader.has(bias)) bias_ = loader.load_weight(bias);
 }
 
 void Linear::forward(const Tensor& x, Tensor& y) const {
@@ -62,9 +62,9 @@ void Linear::forward(const Tensor& x, Tensor& y) const {
 }
 
 PhiMLP::PhiMLP(const ModelLoader& loader, const std::string& prefix)
-    : w1_(loader.load(prefix + ".w1.weight")),
-      w2_(loader.load(prefix + ".w2.weight")),
-      w3_(loader.load(prefix + ".w3.weight")) {}
+    : w1_(loader.load_weight(prefix + ".w1.weight")),
+      w2_(loader.load_weight(prefix + ".w2.weight")),
+      w3_(loader.load_weight(prefix + ".w3.weight")) {}
 
 void PhiMLP::forward(const Tensor& x, Tensor& y) const {
     const std::size_t rows = x.size() / x.size(x.ndim() - 1), hidden = x.size(x.ndim() - 1);
@@ -159,7 +159,7 @@ Tensor layer_ops::combine_experts(const Tensor& packed, const std::vector<std::s
 
 PhiMoE::PhiMoE(const ModelLoader& loader, std::size_t layer_idx) {
     const std::string base = "model.layers." + std::to_string(layer_idx) + ".block_sparse_moe";
-    gate_ = loader.load(base + ".gate.weight");
+    gate_ = loader.load_weight(base + ".gate.weight");
     experts_.reserve(mc26::NUM_EXPERTS);
     for (std::size_t e = 0; e < mc26::NUM_EXPERTS; ++e)
         experts_.emplace_back(loader, base + ".experts." + std::to_string(e));
@@ -258,10 +258,10 @@ void layer_ops::attention_context(const Tensor& q, const Tensor& k, const Tensor
 }
 
 PhiDecoderLayer::PhiDecoderLayer(const ModelLoader& loader, std::size_t layer_idx)
-    : input_norm_weight_(loader.load("model.layers." + std::to_string(layer_idx) + ".input_layernorm.weight")),
-      input_norm_bias_(loader.load("model.layers." + std::to_string(layer_idx) + ".input_layernorm.bias")),
-      post_norm_weight_(loader.load("model.layers." + std::to_string(layer_idx) + ".post_attention_layernorm.weight")),
-      post_norm_bias_(loader.load("model.layers." + std::to_string(layer_idx) + ".post_attention_layernorm.bias")),
+    : input_norm_weight_(loader.load_weight("model.layers." + std::to_string(layer_idx) + ".input_layernorm.weight")),
+      input_norm_bias_(loader.load_weight("model.layers." + std::to_string(layer_idx) + ".input_layernorm.bias")),
+      post_norm_weight_(loader.load_weight("model.layers." + std::to_string(layer_idx) + ".post_attention_layernorm.weight")),
+      post_norm_bias_(loader.load_weight("model.layers." + std::to_string(layer_idx) + ".post_attention_layernorm.bias")),
       attention_(loader, layer_idx), moe_(loader, layer_idx) {}
 
 void PhiDecoderLayer::forward(const Tensor& x, Tensor& y) const {

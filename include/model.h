@@ -20,8 +20,8 @@ private:
                       std::vector<std::vector<int>>& generated_ids) const;
 
     ModelLoader loader_;
-    Tensor embeddings_;
-    Tensor final_norm_weight_, final_norm_bias_;
+    ModelWeight embeddings_;
+    ModelWeight final_norm_weight_, final_norm_bias_;
     Linear lm_head_;
     std::vector<PhiDecoderLayer> layers_;
 };

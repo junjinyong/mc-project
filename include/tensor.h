@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -73,15 +74,37 @@ private:
     std::size_t offset(std::initializer_list<std::size_t> indices) const;
 };
 
+// An operator can read either an ordinary host tensor or an immutable model parameter.
+struct TensorInput {
+    TensorInput(const Tensor& tensor, const float* device = nullptr)
+        : host(tensor), device_data(device) {}
+    const Tensor& host;
+    const float* device_data;
+};
+
+class ModelWeight {
+public:
+    ModelWeight() = default;
+    explicit ModelWeight(Tensor values);
+    operator TensorInput() const;
+    std::size_t size() const { return host_.size(); }
+    std::size_t size(std::size_t dim) const { return host_.size(dim); }
+
+private:
+    struct Storage;
+    Tensor host_;
+    std::shared_ptr<const Storage> storage_;
+};
+
 namespace tensor_ops {
-Tensor gather_rows(const Tensor& table, const std::vector<std::size_t>& ids);
+Tensor gather_rows(TensorInput table, const std::vector<std::size_t>& ids);
 int argmax(const Tensor& logits);
-void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c);
+void matmul_transposed(const Tensor& a, TensorInput b, Tensor& c);
 void add_inplace(Tensor& a, const Tensor& b);
-void add_bias_inplace(Tensor& a, const Tensor& bias);
+void add_bias_inplace(Tensor& a, TensorInput bias);
 void mul(const Tensor& a, const Tensor& b, Tensor& c);
 void silu(const Tensor& x, Tensor& y);
-void layer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias,
+void layer_norm(const Tensor& x, TensorInput weight, TensorInput bias,
                 float eps, Tensor& y);
 void apply_rope(Tensor& q, Tensor& k, std::size_t seq_len,
                 std::size_t q_heads, std::size_t kv_heads, std::size_t head_dim,

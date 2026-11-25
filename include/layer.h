@@ -14,8 +14,8 @@ public:
     Linear(const ModelLoader& loader, const std::string& weight, const std::string& bias = "");
     void forward(const Tensor& x, Tensor& y) const;
 private:
-    Tensor weight_;
-    Tensor bias_;
+    ModelWeight weight_;
+    ModelWeight bias_;
 };
 
 class PhiMLP {
@@ -23,7 +23,7 @@ public:
     PhiMLP(const ModelLoader& loader, const std::string& prefix);
     void forward(const Tensor& x, Tensor& y) const;
 private:
-    Tensor w1_, w2_, w3_;
+    ModelWeight w1_, w2_, w3_;
 };
 
 class PhiMoE {
@@ -31,7 +31,7 @@ public:
     PhiMoE(const ModelLoader& loader, std::size_t layer_idx);
     void forward(const Tensor& x, Tensor& y) const;
 private:
-    Tensor gate_;
+    ModelWeight gate_;
     std::vector<PhiMLP> experts_;
 };
 
@@ -54,8 +54,8 @@ public:
     PhiDecoderLayer(const ModelLoader& loader, std::size_t layer_idx);
     void forward(const Tensor& x, Tensor& y) const;
 private:
-    Tensor input_norm_weight_, input_norm_bias_;
-    Tensor post_norm_weight_, post_norm_bias_;
+    ModelWeight input_norm_weight_, input_norm_bias_;
+    ModelWeight post_norm_weight_, post_norm_bias_;
     PhiAttention attention_;
     PhiMoE moe_;
 };

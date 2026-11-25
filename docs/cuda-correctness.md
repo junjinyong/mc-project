@@ -1,6 +1,6 @@
 # FP32 CUDA correctness checks
 
-This version runs matrix products, bias and residual additions, SiLU, elementwise multiplication, layer normalization, RoPE, grouped-query attention, expert selection and combination, row gathering and greedy token selection on one GPU. Rank 0 still owns request scheduling. The CPU builds expert batches and stages each operator's inputs and outputs. Weights and intermediate tensors cross PCIe on each call. Decode still recomputes the whole prefix.
+The November 25 correctness checkpoint (`9738f82`) ran matrix products, bias and residual additions, SiLU, elementwise multiplication, layer normalization, RoPE, grouped-query attention, expert selection and combination, row gathering and greedy token selection on one GPU. Rank 0 scheduled requests. The CPU built expert batches and staged each operator's inputs and outputs. Weights and intermediate tensors crossed PCIe on each call. Decode recomputed the whole prefix.
 
 ## Reproduce the operator checks
 
@@ -51,6 +51,6 @@ A separate Nsight Systems 2025.1.3 run on seed 42 also passed validation. The fo
 | All GPU kernels | 20,518 | | 1.348 s |
 | Matrix product (subset of kernels) | 10,810 | | 1.256 s |
 
-The current matrix product uploads its weight operand on every call. The next experiment is to keep immutable weights on the GPU, preserving the operator boundaries already checked above. Repeat the same seed and compare H2D bytes, unprofiled grading E2E and mismatches.
+The matrix product uploaded its weight operand on every call at this checkpoint. The [GPU-resident weight experiment](weight-residency.md) repeated the same runs after removing these uploads.
 
 To repeat the trace inside a single-GPU Slurm allocation, prefix the rank executable `./main -n 1 -v --seed 42` with `/usr/local/cuda/bin/nsys profile --trace=cuda --sample=none --cpuctxsw=none -o obj/validation/cuda-seed42`. Collect totals with `/usr/local/cuda/bin/nsys stats --report cuda_gpu_mem_time_sum,cuda_gpu_mem_size_sum,cuda_gpu_kern_sum obj/validation/cuda-seed42.nsys-rep`. Choose a fresh output prefix for another capture.
