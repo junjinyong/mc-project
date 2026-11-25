@@ -1,0 +1,79 @@
+obj/validation/round-three/runs/100842/1-42-trace-base E2E 146.462958 before assignment 34.189 service 112.274 initial prefill 32.788 restored 0
+worker 0 requests 142 urgent 6 mean batch 8.88 fraction assigned 0.941 service ms 114.537
+worker peers requests 882 urgent 64 mean batch 7.11 fraction assigned 0.962 service ms 111.936
+priority 1 requests 456 visible-to-assigned ms 77.482
+priority 2 requests 498 visible-to-assigned ms 13.362
+priority urgent requests 70 visible-to-assigned ms 0.029
+obj/validation/round-three/runs/100842/2-42-trace-continuous E2E 148.508138 before assignment 34.844 service 113.664 initial prefill 31.274 restored 0
+worker 0 requests 122 urgent 4 mean batch 7.62 fraction assigned 0.944 service ms 113.878
+worker peers requests 902 urgent 66 mean batch 8.43 fraction assigned 0.972 service ms 113.641
+priority 1 requests 456 visible-to-assigned ms 83.896
+priority 2 requests 498 visible-to-assigned ms 10.29
+priority urgent requests 70 visible-to-assigned ms 0.109
+new requests 131 weighted latency saved 8.946 service saved 4.444
+incumbents requests 116 weighted latency saved -13.631 service saved -12.463
+other requests 777 weighted latency saved -2.51 service saved -0.962
+urgent requests 70 weighted latency saved -2.834 service saved 0.052
+all requests 1024 weighted latency saved -2.045 service saved -1.39
+obj/validation/round-three/runs/100842/1-42-trace-base E2E 146.462958 before assignment 34.189 service 112.274 initial prefill 32.788 restored 0
+worker 0 requests 142 urgent 6 mean batch 8.88 fraction assigned 0.941 service ms 114.537
+worker peers requests 882 urgent 64 mean batch 7.11 fraction assigned 0.962 service ms 111.936
+priority 1 requests 456 visible-to-assigned ms 77.482
+priority 2 requests 498 visible-to-assigned ms 13.362
+priority urgent requests 70 visible-to-assigned ms 0.029
+obj/validation/round-three/runs/100842/3-42-trace-express E2E 151.050411 before assignment 38.918 service 112.132 initial prefill 33.078 restored 0
+worker 0 requests 111 urgent 14 mean batch 7.93 fraction assigned 0.801 service ms 96.261
+worker peers requests 913 urgent 56 mean batch 7.48 fraction assigned 0.963 service ms 114.439
+priority 1 requests 456 visible-to-assigned ms 79.318
+priority 2 requests 498 visible-to-assigned ms 14.439
+priority urgent requests 70 visible-to-assigned ms 0.068
+other requests 1024 weighted latency saved -4.587 service saved 0.142
+urgent requests 70 weighted latency saved 2.282 service saved 5.289
+all requests 1024 weighted latency saved -4.587 service saved 0.142
+obj/validation/round-three/runs/100855/1-73-trace-base E2E 166.41598 before assignment 42.902 service 123.514 initial prefill 34.369 restored 0
+worker 0 requests 123 urgent 17 mean batch 7.69 fraction assigned 0.956 service ms 125.253
+worker peers requests 901 urgent 48 mean batch 8.58 fraction assigned 0.968 service ms 123.254
+priority 1 requests 435 visible-to-assigned ms 104.105
+priority 2 requests 524 visible-to-assigned ms 12.796
+priority urgent requests 65 visible-to-assigned ms 0.042
+obj/validation/round-three/runs/100845/1-73-trace-continuous E2E 146.379873 before assignment 34.41 service 111.97 initial prefill 29.78 restored 0
+worker 0 requests 129 urgent 8 mean batch 8.06 fraction assigned 0.971 service ms 107.555
+worker peers requests 895 urgent 57 mean batch 8.36 fraction assigned 0.964 service ms 112.595
+priority 1 requests 435 visible-to-assigned ms 62.597
+priority 2 requests 524 visible-to-assigned ms 14.294
+priority urgent requests 65 visible-to-assigned ms 0.029
+new requests 191 weighted latency saved 34.917 service saved 19.95
+incumbents requests 139 weighted latency saved 30.463 service saved 9.493
+other requests 694 weighted latency saved 13.042 service saved 9.059
+urgent requests 65 weighted latency saved 8.097 service saved 10.256
+all requests 1024 weighted latency saved 20.036 service saved 11.544
+obj/validation/round-three/runs/100855/1-73-trace-base E2E 166.41598 before assignment 42.902 service 123.514 initial prefill 34.369 restored 0
+worker 0 requests 123 urgent 17 mean batch 7.69 fraction assigned 0.956 service ms 125.253
+worker peers requests 901 urgent 48 mean batch 8.58 fraction assigned 0.968 service ms 123.254
+priority 1 requests 435 visible-to-assigned ms 104.105
+priority 2 requests 524 visible-to-assigned ms 12.796
+priority urgent requests 65 visible-to-assigned ms 0.042
+obj/validation/round-three/runs/100845/2-73-trace-adaptive E2E 151.196991 before assignment 37.884 service 113.313 initial prefill 33.341 restored 0
+worker 0 requests 126 urgent 6 mean batch 7.0 fraction assigned 0.959 service ms 113.074
+worker peers requests 898 urgent 59 mean batch 7.55 fraction assigned 0.968 service ms 113.346
+priority 1 requests 435 visible-to-assigned ms 80.91
+priority 2 requests 524 visible-to-assigned ms 12.066
+priority urgent requests 65 visible-to-assigned ms 0.038
+other requests 1024 weighted latency saved 15.219 service saved 10.201
+urgent requests 65 weighted latency saved 2.34 service saved 7.045
+all requests 1024 weighted latency saved 15.219 service saved 10.201
+obj/validation/round-three/runs/100855/1-73-trace-base E2E 166.41598 before assignment 42.902 service 123.514 initial prefill 34.369 restored 0
+worker 0 requests 123 urgent 17 mean batch 7.69 fraction assigned 0.956 service ms 125.253
+worker peers requests 901 urgent 48 mean batch 8.58 fraction assigned 0.968 service ms 123.254
+priority 1 requests 435 visible-to-assigned ms 104.105
+priority 2 requests 524 visible-to-assigned ms 12.796
+priority urgent requests 65 visible-to-assigned ms 0.042
+obj/validation/round-three/runs/100845/3-73-trace-express E2E 153.177895 before assignment 38.834 service 114.344 initial prefill 33.435 restored 0
+worker 0 requests 118 urgent 13 mean batch 9.08 fraction assigned 0.795 service ms 104.081
+worker peers requests 906 urgent 52 mean batch 7.55 fraction assigned 0.947 service ms 115.811
+priority 1 requests 435 visible-to-assigned ms 81.883
+priority 2 requests 524 visible-to-assigned ms 7.713
+priority urgent requests 65 visible-to-assigned ms 0.839
+other requests 1024 weighted latency saved 13.238 service saved 9.171
+urgent requests 65 weighted latency saved 4.421 service saved 10.299
+all requests 1024 weighted latency saved 13.238 service saved 9.171

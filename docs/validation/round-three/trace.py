@@ -1,5 +1,6 @@
 """Add diagnostic events to an isolated model source. The evaluator remains unchanged."""
 import sys
+import re
 from pathlib import Path
 p=Path(sys.argv[1])/"src/model.cu"
 s=p.read_text()
@@ -34,7 +35,8 @@ struct Run {
     }
 };
 }''')
-edit('    const auto limit = batch_limit("MC_BATCH_SIZE", 1);','    r3::Run run(rank);\n    const auto limit = batch_limit("MC_BATCH_SIZE", 1);')
+edit('    MPI_Comm_size(MPI_COMM_WORLD, &size);\n    const auto limit',
+     '    MPI_Comm_size(MPI_COMM_WORLD, &size);\n    r3::Run run(rank);\n    const auto limit')
 edit('        if (inputs.empty()) return;', '        if (inputs.empty()) return;\n        ++r3::batch;')
 edit('    online_submit_output({id}', '    r3::mark("submit",id);\n    online_submit_output({id}')
 marker='            for (std::size_t i = 0; i < arrivals.size(); ++i)\n                ready['
@@ -51,12 +53,16 @@ edit('            Tensor logits = forward_batch(group, sampled);','''           
             Tensor logits = forward_batch(group, sampled);
             r3::mark("end",step,group.size());''')
 if 'if (lru) entries.splice' in s:
-    edit('    history.prepare(requests, prefill_limit, steps);','''    history.prepare(requests, prefill_limit, steps);
-    for (const auto& req:requests) r3::mark("reuse",req.slot,req.caches.empty()?0:req.caches[0].size());''')
+    def record_prefix(match):
+        return match[0] + f'\n        for (const auto& req : {match[1]}) r3::mark("reuse",req.slot,req.caches.empty()?0:req.caches[0].size());'
+    s,n=re.subn(r'history\.prepare\((\w+),[^;]+\);',record_prefix,s)
+    assert n==1
 if 'credit_tag' in s:
     edit('                return incoming;','                for (auto id:late_ids) r3::mark("join",id);\n                return incoming;')
-    edit('if (may_refill) extra=std::async(std::launch::async,[&] {',
-         'if (may_refill) extra=std::async(std::launch::async,[&,ordinal=r3::batch] {\n                r3::worker=worker; r3::batch=ordinal;')
-    edit('                send_prompts(worker,incoming,refill_tag);',
-         '                for(auto id:late_ids) r3::mark("join",id);\n                send_prompts(worker,incoming,refill_tag);')
+    s,n=re.subn(r'(if \(may_refill\) extra\s*=\s*std::async\(std::launch::async,\s*)\[&\] \{',
+                r'\1[&,ordinal=r3::batch] {\n                r3::worker=worker; r3::batch=ordinal;',s)
+    assert n==1
+    s,n=re.subn(r'(                send_prompts\(worker,\s*incoming,\s*refill_tag\);)',
+                r'                for(auto id:late_ids) r3::mark("join",id);\n\1',s)
+    assert n==1
 p.write_text(s)

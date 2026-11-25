@@ -1,0 +1,14 @@
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -327,6 +327,11 @@
+         }
+         inputs.clear();
+         ids.clear();
++        if (!nonblocking && !ready.empty() && -ready.begin()->first.first >= 5) {
++            std::size_t waiting = 0;
++            for (const auto& bucket : ready) waiting += bucket.second.size();
++            if (waiting <= 2*limit) limit = std::min<std::size_t>(limit, 8);
++        }
+         while (!ready.empty() && ids.size() < limit) {
+             auto first = ready.begin();
+             auto& bucket = first->second;

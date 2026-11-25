@@ -49,6 +49,9 @@ PY
         git archive "$rev" Makefile src include run.sh | tar -x -C "$dir"
         case "$name" in
             base|prefix|counters) ;;
+            continuous-adaptive)
+                patch --batch --fuzz=0 -d "$dir" -p1 < "$d/continuous.patch"
+                patch --batch --fuzz=0 -d "$dir" -p1 < "$d/continuous-adaptive.patch" ;;
             staged|register|parallel-qo|fp32|compact|small|fused|attention|adaptive|express|continuous)
                 patch --batch --fuzz=0 -d "$dir" -p1 < "$d/$name.patch" ;;
             *) echo "Unknown variant $name" >&2; exit 2 ;;

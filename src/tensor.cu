@@ -887,39 +887,52 @@ __global__ void pack_expert_inputs(const ExpertTile* tiles, const int* count,
     packed[offset+256] = __float2half_rn(value - __half2float(hi));
 }
 
-template<bool activate>
-__global__ void finish_experts(const ExpertTile* jobs, const int* count, const PackedExperts* weights,
-                               const float* partial, __half* middle, float* output, int capacity, int splits) {
-    constexpr int n = activate ? mc26::EXPERT_INTERMEDIATE_SIZE : mc26::HIDDEN_SIZE;
-    constexpr int stride = activate ? 2*n : n;
+__global__ void activate_experts(const ExpertTile* jobs, const int* count, const PackedExperts* weights,
+                                 const float* partial, __half* middle, int capacity, int splits) {
+    constexpr int n = mc26::EXPERT_INTERMEDIATE_SIZE, stride = 2*n;
     const int tile = blockIdx.y;
     if (tile >= *count) return;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int row = i/n, col = i%n, expert = jobs[tile].expert;
-    if constexpr (!activate) { if (row >= jobs[tile].count) return; }
     const int off = tile*16*stride + (col/16)*256 + row*16 + col%16;
     float sum = 0.0f, up = 0.0f;
     for (int s=0; s<splits; ++s) {
         const float* part = partial + s*capacity*16*stride + off;
         sum += part[0];
-        if constexpr (activate) up += part[16*n];
+        up += part[16*n];
     }
-    if constexpr (activate) {
-        sum *= weights->gate[expert].inverse_scale;
-        up *= weights->up[expert].inverse_scale;
-        const float value = (sum / (1.0f + static_cast<float>(exp(-double(sum))))) * up;
-        const int index = (tile*(n/16)+col/16)*512 + row*16 + col%16;
-        const __half hi = __float2half_rn(value);
-        middle[index] = hi;
-        middle[index+256] = __float2half_rn(value - __half2float(hi));
-    } else {
-        output[jobs[tile].slot[row]*n + col] = sum * weights->down[expert].inverse_scale;
+    sum *= weights->gate[expert].inverse_scale;
+    up *= weights->up[expert].inverse_scale;
+    const float value = (sum / (1.0f + static_cast<float>(exp(-double(sum))))) * up;
+    const int index = (tile*(n/16)+col/16)*512 + row*16 + col%16;
+    const __half hi = __float2half_rn(value);
+    middle[index] = hi;
+    middle[index+256] = __float2half_rn(value - __half2float(hi));
+}
+
+// Routing records where each choice landed. Finish both expert rows directly at the token.
+__global__ void combine_down(const ExpertTile* jobs, const PackedExperts* weights, const int* packed_rows,
+                             const float* partial, float* output, int elements, bool residual) {
+    constexpr int width = mc26::HIDDEN_SIZE;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= elements) return;
+    const int token = i/width, col = i%width;
+    float value[2];
+    #pragma unroll
+    for (int choice = 0; choice < 2; ++choice) {
+        const int packed = packed_rows[2*token + choice];
+        const int tile = packed/16, row = packed%16;
+        const int offset = tile*16*width + (col/16)*256 + row*16 + col%16;
+        value[choice] = partial[offset] * weights->down[jobs[tile].expert].inverse_scale;
     }
+    const float sum = 0.5f*value[0] + 0.5f*value[1];
+    output[i] = residual ? output[i] + sum : sum;
 }
 }
 
 void tensor_ops::project_experts(const ExpertTile* jobs, const int* count, int capacity,
-                                 const PackedExperts* weights, const float* input, float* slots) {
+                                 const PackedExperts* weights, const float* input, float* output,
+                                 const int* packed_rows, int rows, bool residual) {
     constexpr int hidden = mc26::HIDDEN_SIZE, inner = mc26::EXPERT_INTERMEDIATE_SIZE;
     constexpr int gate_tiles = 2*inner/16, down_tiles = hidden/16;
     const int splits = std::min(16, (512 + capacity*(gate_tiles/4)-1)/(capacity*(gate_tiles/4)));
@@ -929,11 +942,11 @@ void tensor_ops::project_experts(const ExpertTile* jobs, const int* count, int c
     pack_expert_inputs<<<dim3(16*hidden/256,capacity),256,0,cuda_ops::forward_stream()>>>(jobs,count,input,packed.get());
     tensor_core_projection<Projection::expert_gate_up><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
         packed.get(),nullptr,partial.get(),gate_tiles,hidden/16,capacity,jobs,count,weights);
-    finish_experts<true><<<dim3(16*inner/256,capacity),256,0,cuda_ops::forward_stream()>>>(
-        jobs,count,weights,partial.get(),middle.get(),nullptr,capacity,splits);
+    activate_experts<<<dim3(16*inner/256,capacity),256,0,cuda_ops::forward_stream()>>>(
+        jobs,count,weights,partial.get(),middle.get(),capacity,splits);
     tensor_core_projection<Projection::expert_down><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
         middle.get(),nullptr,partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
-    finish_experts<false><<<dim3(16*hidden/256,capacity),256,0,cuda_ops::forward_stream()>>>(
-        jobs,count,weights,partial.get(),nullptr,slots,capacity,1);
+    combine_down<<<(rows*hidden+255)/256,256,0,cuda_ops::forward_stream()>>>(
+        jobs,weights,packed_rows,partial.get(),output,rows*hidden,residual);
     cuda_ops::check(cudaGetLastError(), "tensor core expert projections");
 }

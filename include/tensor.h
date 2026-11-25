@@ -163,7 +163,8 @@ private:
 
 namespace tensor_ops {
 void project_experts(const ExpertTile* jobs, const int* count, int capacity,
-                     const PackedExperts* weights, const float* input, float* slots);
+                     const PackedExperts* weights, const float* input, float* output,
+                     const int* packed_rows, int rows, bool residual);
 void project_device(const float* input, TensorInput weight, const float* bias, float* output, std::size_t rows);
 void norm_device(const float* input, TensorInput weight, TensorInput bias, float* output, std::size_t rows);
 void residual_norm_device(float* hidden, const float* update, TensorInput weight, TensorInput bias,

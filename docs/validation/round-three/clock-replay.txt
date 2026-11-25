@@ -1,0 +1,48 @@
+Maximum calibration half-RTT: 1.41 us
+obj/validation/round-three/runs/100716/1-42-trace-input rows 19803
+all 1024 hits 1016 1016 rows 2722 2718 extra/lost 3 7 changed 9
+1 456 hits 453 453 rows 1136 1135 extra/lost 0 1 changed 1
+2 498 hits 493 493 rows 1420 1417 extra/lost 3 6 changed 8
+5 7 hits 7 7 rows 14 14 extra/lost 0 0 changed 0
+6 15 hits 15 15 rows 36 36 extra/lost 0 0 changed 0
+7 13 hits 13 13 rows 31 31 extra/lost 0 0 changed 0
+8 17 hits 17 17 rows 43 43 extra/lost 0 0 changed 0
+9 14 hits 14 14 rows 29 29 extra/lost 0 0 changed 0
+10 4 hits 4 4 rows 13 13 extra/lost 0 0 changed 0
+dequeued during previous batch 1 147 of 456 mean residual ms 49.621
+dequeued during previous batch 2 175 of 498 mean residual ms 44.767
+dequeued during previous batch urgent 0 of 70 mean residual ms 0.0
+FIFO length histogram [(0, 8), (1, 329), (2, 268), (3, 186), (4, 138), (5, 22), (6, 22), (7, 10), (8, 10), (9, 1), (10, 1), (11, 14), (12, 13), (13, 2)]
+CLOCK length histogram [(0, 8), (1, 332), (2, 268), (3, 182), (4, 139), (5, 22), (6, 21), (7, 11), (8, 10), (9, 1), (10, 1), (11, 14), (12, 13), (13, 2)]
+Maximum calibration half-RTT: 1.36 us
+obj/validation/round-three/runs/100716/2-73-trace-input rows 19803
+all 1024 hits 1016 1016 rows 2730 2713 extra/lost 17 34 changed 28
+1 435 hits 430 430 rows 1148 1153 extra/lost 15 10 changed 15
+2 524 hits 521 521 rows 1423 1406 extra/lost 0 17 changed 11
+5 16 hits 16 16 rows 33 33 extra/lost 0 0 changed 0
+6 14 hits 14 14 rows 34 34 extra/lost 0 0 changed 0
+7 11 hits 11 11 rows 38 31 extra/lost 0 7 changed 1
+8 12 hits 12 12 rows 31 31 extra/lost 0 0 changed 0
+9 6 hits 6 6 rows 12 12 extra/lost 0 0 changed 0
+10 6 hits 6 6 rows 11 13 extra/lost 2 0 changed 1
+dequeued during previous batch 1 150 of 435 mean residual ms 54.728
+dequeued during previous batch 2 147 of 524 mean residual ms 33.762
+dequeued during previous batch urgent 0 of 65 mean residual ms 0.0
+FIFO length histogram [(0, 8), (1, 326), (2, 260), (3, 204), (4, 133), (5, 17), (6, 26), (7, 10), (8, 11), (9, 3), (11, 11), (12, 11), (13, 1), (14, 1), (17, 2)]
+CLOCK length histogram [(0, 8), (1, 336), (2, 260), (3, 194), (4, 131), (5, 18), (6, 25), (7, 12), (8, 11), (9, 4), (11, 10), (12, 11), (13, 1), (14, 1), (17, 2)]
+Maximum calibration half-RTT: 1.44 us
+obj/validation/round-three/runs/100716/3-1352393831-trace-input rows 19803
+all 1024 hits 1016 1016 rows 2801 2798 extra/lost 3 6 changed 6
+1 461 hits 458 458 rows 1294 1294 extra/lost 2 2 changed 3
+2 493 hits 489 489 rows 1337 1334 extra/lost 1 4 changed 3
+5 7 hits 7 7 rows 23 23 extra/lost 0 0 changed 0
+6 14 hits 14 14 rows 32 32 extra/lost 0 0 changed 0
+7 7 hits 7 7 rows 20 20 extra/lost 0 0 changed 0
+8 16 hits 16 16 rows 41 41 extra/lost 0 0 changed 0
+9 16 hits 15 15 rows 25 25 extra/lost 0 0 changed 0
+10 10 hits 10 10 rows 29 29 extra/lost 0 0 changed 0
+dequeued during previous batch 1 153 of 461 mean residual ms 64.655
+dequeued during previous batch 2 176 of 493 mean residual ms 34.227
+dequeued during previous batch urgent 0 of 70 mean residual ms 0.0
+FIFO length histogram [(0, 8), (1, 315), (2, 262), (3, 190), (4, 141), (5, 26), (6, 30), (7, 10), (8, 9), (9, 4), (11, 13), (12, 15), (17, 1)]
+CLOCK length histogram [(0, 8), (1, 318), (2, 261), (3, 189), (4, 139), (5, 26), (6, 30), (7, 11), (8, 9), (9, 4), (11, 13), (12, 15), (17, 1)]

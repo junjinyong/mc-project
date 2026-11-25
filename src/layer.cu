@@ -363,7 +363,7 @@ Tensor layer_ops::combine_experts(const Tensor& packed, const std::vector<std::s
 namespace {
 constexpr int routed_rows = 16;
 
-__global__ void make_routed_tiles(const int* selected, int choices, ExpertTile* tiles, int* tile_count) {
+__global__ void make_routed_tiles(const int* selected, int choices, ExpertTile* tiles, int* tile_count, int* packed_rows) {
     __shared__ int counts[mc26::NUM_EXPERTS], starts[mc26::NUM_EXPERTS];
     const int e = threadIdx.y, lane = threadIdx.x;
     int count = 0;
@@ -395,21 +395,12 @@ __global__ void make_routed_tiles(const int* selected, int choices, ExpertTile* 
                 tile.count = min(routed_rows, count-index);
             }
             tile.slot[index % routed_rows] = i;
+            packed_rows[i] = starts[e]*routed_rows + index;
         }
         prior += __popc(mask);
     }
 }
 
-template<bool residual>
-__global__ void combine_slots(const float* slots, float* output, int width, int count) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) {
-        const int first = (i / width) * (2 * width) + i % width;
-        const float sum = 0.5f * slots[first] + 0.5f * slots[first + width];
-        if constexpr (residual) output[i] += sum;
-        else output[i] = sum;
-    }
-}
 }
 
 struct PhiMoE::DeviceWeights {
@@ -419,15 +410,15 @@ struct PhiMoE::DeviceWeights {
     void project(const float* input, const float* router, float* output, std::size_t rows, bool residual) const {
         const int choices = 2 * rows;
         const int capacity = std::min(choices, int(mc26::NUM_EXPERTS) + choices / routed_rows);
-        cuda_ops::DeviceBuffer<int> selected(choices), count(1);
+        cuda_ops::DeviceBuffer<int> selected(choices), count(1), packed_rows(choices);
         cuda_ops::DeviceBuffer<ExpertTile> jobs(capacity);
-        cuda_ops::DeviceBuffer<float> slots(choices * mc26::HIDDEN_SIZE);
-        project_and_route<<<rows,dim3(32,mc26::NUM_EXPERTS),0,cuda_ops::forward_stream()>>>(input, router, selected.get());
-        make_routed_tiles<<<1,dim3(32,mc26::NUM_EXPERTS),0,cuda_ops::forward_stream()>>>(selected.get(), choices, jobs.get(), count.get());
-        tensor_ops::project_experts(jobs.get(), count.get(), capacity, table.get(), input, slots.get());
-        const auto elements = rows * mc26::HIDDEN_SIZE;
-        if (residual) combine_slots<true><<<(elements+255)/256,256,0,cuda_ops::forward_stream()>>>(slots.get(),output,mc26::HIDDEN_SIZE,elements);
-        else combine_slots<false><<<(elements+255)/256,256,0,cuda_ops::forward_stream()>>>(slots.get(),output,mc26::HIDDEN_SIZE,elements);
+
+        const auto stream = cuda_ops::forward_stream();
+        const dim3 workers(32, mc26::NUM_EXPERTS);
+        project_and_route<<<rows,workers,0,stream>>>(input, router, selected.get());
+        make_routed_tiles<<<1,workers,0,stream>>>(selected.get(), choices, jobs.get(), count.get(), packed_rows.get());
+        tensor_ops::project_experts(jobs.get(), count.get(), capacity, table.get(), input, output,
+                                    packed_rows.get(), rows, residual);
         cuda_ops::check(cudaGetLastError(), "grouped experts");
     }
 };
