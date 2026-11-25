@@ -41,7 +41,7 @@ For the captured 16-request batch, sum `4 × N × K` bytes and `2 × M × N × K
 
 ## Reproduction
 
-From the repository root on the login node, check the queue before each allocation. Use separate allocations for Systems and Compute to fit the two-minute limit. The build applies the NVTX instrumentation to copies in `obj/validation/projections/`. Each run writes its reports under its Slurm job ID. [Instrumentation](validation/projection-ranges.patch) · [Build and profiling commands](validation/profile-projections.sh)
+From the repository root on the login node, check the queue before each allocation. Use separate allocations for Systems and Compute to fit the two-minute limit. The build applies the NVTX instrumentation to copies in `obj/validation/projections/`. Each run writes its reports under its Slurm job ID. [Forward ranges](validation/profile-forward.py) · [Projection ranges](validation/projection-ranges.patch) · [Build and profiling commands](validation/profile-projections.sh)
 
 ```bash
 profile_gpu() {

@@ -18,6 +18,9 @@ Use one MPI rank per RTX 3090, two nodes, 1,024 requests, validation on and warm
 | warp-router, caps 32/32 | 42 | 282.9 | 0/1,024 | 623.27 |
 | warp-router, caps 32/32 | 73 | 269.8 | 0/1,024 | 619.13 |
 | priority-v1, caps 32/32 | 42 | 238.9 | 0/1,024 | 646.36 |
+| priority-v1, caps 24/24 | 42 | 275.2 | 0/1,024 | 585.05 |
+| warp-attn, caps 32/32 | 42 | 248.2 | 1/1,024 | 607.84 |
+| batched-sample, caps 32/32 | 42 | 213.3 | 0/1,024 | 639.57 |
 
 **Small-row expert projections.** The original decode trace spent 407 ms in separate gate/up projections for two to four routed tokens. One warp now reads contiguous FP32 gate and up weights for one output channel, shares both weight loads across the routed tokens, reduces the dot products and applies SiLU and multiplication. Under the full workload, seed 42 improved by 12.19%. On one GPU the 32-request seed-73 validation passed with zero mismatches. [Original Nsight evidence](kernel-profile.md)
 
@@ -40,3 +43,9 @@ In the GPU-resident seed-73 Systems trace (job 100025), 16 requests packed 274 p
 **Batch size and router projection.** Raising both batch caps from 16 to 32 on parallel-norm reduced weighted E2E by 30.5% with zero mismatches. The next change assigns one warp to each router dot product and selects both experts in the same block, retaining quantization and tie handling. At fixed caps of 32/32, seed 42 improved another 34.3%. Both full seeds passed (jobs 100049 and 100051), as did routing, MoE and packed decoder CPU checks. The launcher now defaults to two nodes and caps 32/32.
 
 **Dispatch by priority.** In the warp-router Systems trace (job 100052), 580 packed prefill rows took 80.9 ms, including 51.4 ms of Tensor Core kernels and 7.5 ms of attention. Seven decode passes of 32 rows took 107.7 ms, including 62.2 ms of Tensor Core kernels and 10.9 ms of attention. Since a full batch can occupy a worker for this long, rank 0 now drains arrived requests and dispatches by descending reported priority, FIFO within a priority. Idle workers immediately take available work, and EOS and submission still operate per request. At matched caps on seed 42, weighted E2E fell 15.6% from 282.9 to 238.9 ms (job 100059).
+
+**Rejected latency candidates.** On priority-v1, caps 24/24 increased seed-42 latency to 275.2 ms from 238.9 ms at 32/32. A warp-reduced attention dot product with parallel exponentiation passed the CPU head, window, cached-window and packed decoder checks, then produced one incorrect token on the full workload and measured 248.2 ms (grading 250.7 ms). Reverted its change in reduction order.
+
+**Tensor Core counters.** Nsight Compute job 100071 sampled the first dense query during prefill (601 prompt rows) and the first grouped gate/up during decode (32 rows). The prefill launch measured 426 µs, 46.4% SM throughput, 25.3% DRAM throughput and 91.9% L2 sector hits. The decode expert launch measured 94 µs, 25.5% SM throughput and **91.2% DRAM throughput, 830 GB/s**. The latter has little remaining DRAM bandwidth on this GPU. Both captures passed validation. Reproduce on the annotated warp-router binary with `MC_BATCH_SIZE=32 MC_PROFILE_REQUESTS=256` and the `prefill-dense` and `decode-expert` profiling actions.
+
+**Batched sampling.** Compute the greedy token for every row of the language-head output in one grid before copying logits to host. Each request receives its complete logits at the original generation step, with the same lowest-index tie break. This removes a second upload and launch per request per step. The argmax component and 32-request validation passed. At caps 32/32 the full evaluator measured 213.3 ms with zero mismatches (job 100081), 10.7% below priority-v1.

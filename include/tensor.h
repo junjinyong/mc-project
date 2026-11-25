@@ -140,6 +140,7 @@ void gather_device(const float* source, std::size_t source_rows, std::size_t wid
                    const std::vector<std::size_t>& ids, float* output);
 Tensor gather_rows(TensorInput table, const std::vector<std::size_t>& ids);
 int argmax(const Tensor& logits);
+void argmax_device(const float* logits, int width, int* output, std::size_t rows);
 void matmul_transposed(const Tensor& a, TensorInput b, Tensor& c);
 Tensor expert_mlp_cuda(const Tensor& x, TensorInput gate, TensorInput up, TensorInput down);
 void add_inplace(Tensor& a, const Tensor& b);

@@ -18,6 +18,7 @@ for action in "$@"; do
         build)
             source_dir=${MC_PROFILE_SOURCE:-.}
             cp -R "$source_dir/Makefile" "$source_dir/src" "$source_dir/include" "$work/"
+            python3 docs/validation/profile-forward.py "$work/src/model.cu"
             patch --batch --fuzz=0 -d "$work" -p1 < docs/validation/projection-ranges.patch
             make -C "$work" -f Makefile -f - -j6 NVCC="/usr/local/cuda/bin/nvcc -lineinfo" all <<< 'LDFLAGS += -ldl'
             ;;
@@ -34,8 +35,19 @@ for action in "$@"; do
                 -o "$run/compute" "$work/main" -v -n "$requests" --seed 73 -o "$output"
             /usr/local/cuda/bin/ncu --import "$run/compute.ncu-rep" --page raw --csv > "$run/counters.csv"
             ;;
+        prefill-dense|decode-expert)
+            phase=${action%-*}
+            mode=0
+            if [[ "$phase" == decode ]]; then mode=1; fi
+            /usr/local/cuda/bin/ncu --profile-from-start off --nvtx --nvtx-include "$phase/" \
+                --kernel-name-base demangled --kernel-name "regex:tensor_core_projection.*Projection.${mode}>" \
+                --launch-count 1 --clock-control none --cache-control all --section SpeedOfLight \
+                --section MemoryWorkloadAnalysis --section SchedulerStats --section LaunchStats \
+                -o "$run/$action" "$work/main" -v -n "$requests" --seed 73 -o "$output"
+            /usr/local/cuda/bin/ncu --import "$run/$action.ncu-rep" --page raw --csv > "$run/$action.csv"
+            ;;
         *)
-            echo "Usage: $0 build|systems|compute [...]" >&2
+            echo "Usage: $0 build|systems|compute|prefill-dense|decode-expert [...]" >&2
             exit 2
             ;;
     esac

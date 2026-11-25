@@ -320,6 +320,8 @@ __global__ void gather_kernel(const float* table, const std::size_t* ids, float*
 }
 
 __global__ void argmax_kernel(const float* logits, int n, int* output) {
+    logits += std::size_t(blockIdx.x) * n;
+    output += blockIdx.x;
     __shared__ float best_values[threads];
     __shared__ int best_ids[threads];
     const unsigned lane = threadIdx.x;
@@ -401,6 +403,11 @@ Tensor gather_rows(TensorInput source, const std::vector<std::size_t>& ids) {
             std::copy_n(table.data() + ids[i]*width, width, out.data() + i*width);
     }
     return out;
+}
+
+void argmax_device(const float* logits, int width, int* output, std::size_t rows) {
+    argmax_kernel<<<rows,threads>>>(logits, width, output);
+    cuda_ops::check(cudaGetLastError(), "batched argmax");
 }
 
 int argmax(const Tensor& logits) {

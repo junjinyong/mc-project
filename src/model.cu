@@ -132,7 +132,8 @@ struct PhiTinyMoEModel::Request {
     std::vector<int> generated;
 };
 
-Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group) const {
+Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group, std::vector<int>& next) const {
+    next.resize(group.size());
     std::vector<std::size_t> tokens, last_rows;
     std::vector<AttentionSpan> spans;
     for (const auto* request : group) {
@@ -154,7 +155,10 @@ Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group) const 
         Tensor logits({group.size(), mc26::VOCAB_SIZE});
         cuda_ops::DeviceBuffer<float> output(logits.size());
         lm_head_.forward_device(norm.get(), output.get(), group.size());
+        cuda_ops::DeviceBuffer<int> sampled(group.size());
+        tensor_ops::argmax_device(output.get(), mc26::VOCAB_SIZE, sampled.get(), group.size());
         output.download(logits.data());
+        sampled.download(next.data());
         return logits;
     }
     Tensor hidden = tensor_ops::gather_rows(embeddings_, tokens);
@@ -171,6 +175,10 @@ Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group) const 
     Tensor normed(last.shape()), logits;
     tensor_ops::layer_norm(last, final_norm_weight_, final_norm_bias_, mc26::NORM_EPS, normed);
     lm_head_.forward(normed, logits);
+    for (std::size_t r = 0; r < group.size(); ++r) {
+        const float* row = logits.data() + r * mc26::VOCAB_SIZE;
+        next[r] = std::max_element(row, row + mc26::VOCAB_SIZE) - row;
+    }
     return logits;
 }
 
@@ -273,13 +281,12 @@ void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::si
         for (std::size_t first = 0; first < active.size();) {
             const auto count = std::min(group_limit, active.size() - first);
             std::vector<Request*> group(active.begin() + first, active.begin() + first + count);
-            Tensor logits = forward_batch(group);
+            std::vector<int> sampled;
+            Tensor logits = forward_batch(group, sampled);
             for (std::size_t r = 0; r < group.size(); ++r) {
                 auto& req = *group[r];
-                Tensor row({1, mc26::VOCAB_SIZE});
-                std::copy_n(&logits.at(r, 0), row.size(), row.data());
-                const int next = tensor_ops::argmax(row);
-                std::copy_n(row.data(), row.size(), &req.logits.at(0, step, 0));
+                const int next = sampled[r];
+                std::copy_n(&logits.at(r, 0), mc26::VOCAB_SIZE, &req.logits.at(0, step, 0));
                 req.generated.push_back(next);
                 if (next == mc26::EOS_TOKEN_ID || step + 1 == steps) {
                     complete(req.slot, std::move(req.logits), std::move(req.generated));
