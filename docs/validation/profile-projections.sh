@@ -23,7 +23,7 @@ for action in "$@"; do
             make -C "$work" -f Makefile -f - -j6 NVCC="/usr/local/cuda/bin/nvcc -lineinfo" all <<< 'LDFLAGS += -ldl'
             ;;
         systems)
-            /usr/local/cuda/bin/nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none \
+            /usr/local/cuda/bin/nsys profile --cuda-graph-trace=node --trace=cuda,nvtx --sample=none --cpuctxsw=none \
                 --capture-range=cudaProfilerApi --capture-range-end=stop -o "$run/systems" \
                 "$work/main" -v -n "$requests" --seed 73 -o "$output"
             /usr/local/cuda/bin/nsys export --type sqlite -o "$run/systems.sqlite" "$run/systems.nsys-rep"

@@ -39,13 +39,12 @@
  #include <math_constants.h>
  #include <cmath>
  #include <limits>
-@@ -234,5 +266,6 @@
+@@ -234,4 +266,5 @@
  void launch_matmul(const float* a, const float* b, float* c, std::size_t m,
                     std::size_t n, std::size_t k) {
 +    ProfileProjection tag("matmul", m, n, k);
      if (m == 1) {
          constexpr unsigned outputs = 32;
-         matvec_kernel<<<(n + outputs - 1) / outputs, outputs>>>(a, b, c, n, k);
 @@ -399,11 +432,13 @@
      input.upload(x.data());
      if (single_token) {

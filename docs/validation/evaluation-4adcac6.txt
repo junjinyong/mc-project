@@ -1,0 +1,133 @@
+Frozen default-launcher evaluation (2 nodes x 4 RTX 3090, one MPI rank per GPU).
+All runs used validation on, warm-up off and 1,024 requests. Baseline caps 32/32; final caps 16/16.
+Each section gives the exact implementation, binary, command and evaluator summary.
+
+Implementation c0bf31fd2638eb3ec4ea058420029776f0afa9ad
+Executable SHA-256 c6f58278fc2da717e66bdc9f61f8e08ec26b1719adc5f28da322c25ed11c344a
+Slurm allocation 100121
+./run.sh -v -n 1024 --seed 42 -o /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-42-a6FrmW/outputs.bin
+Validation: ON
+Warm-up: OFF
+Number of sequences: 1024
+Throughput: 646.391397 (sequences/sec)
+Validation: PASSED!
+Weighted E2E latency: 181.294504 (ms)
+Grading E2E latency: 181.294504 (ms)
+Mismatched requests: 0/1024
+
+Implementation c0bf31fd2638eb3ec4ea058420029776f0afa9ad
+Executable SHA-256 c6f58278fc2da717e66bdc9f61f8e08ec26b1719adc5f28da322c25ed11c344a
+Slurm allocation 100127
+./run.sh -v -n 1024 --seed 73 -o /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-73-WKQjAU/outputs.bin
+Validation: ON
+Warm-up: OFF
+Number of sequences: 1024
+Throughput: 643.816938 (sequences/sec)
+Validation: PASSED!
+Weighted E2E latency: 191.062660 (ms)
+Grading E2E latency: 191.062660 (ms)
+Mismatched requests: 0/1024
+
+Implementation c0bf31fd2638eb3ec4ea058420029776f0afa9ad
+Executable SHA-256 c6f58278fc2da717e66bdc9f61f8e08ec26b1719adc5f28da322c25ed11c344a
+Slurm allocation 100132
+./run.sh -v -n 1024 --seed 1352393831 -o /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-1352393831-oqjVAh/outputs.bin
+Validation: ON
+Warm-up: OFF
+Number of sequences: 1024
+Throughput: 650.243536 (sequences/sec)
+Validation: PASSED!
+Weighted E2E latency: 186.237176 (ms)
+Grading E2E latency: 186.237176 (ms)
+Mismatched requests: 0/1024
+
+Implementation c0bf31fd2638eb3ec4ea058420029776f0afa9ad
+Executable SHA-256 c6f58278fc2da717e66bdc9f61f8e08ec26b1719adc5f28da322c25ed11c344a
+Slurm allocation 100264
+./run.sh -v -n 1024 --seed 1491460648 -o /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-1491460648-4puTgR/outputs.bin
+Validation: ON
+Warm-up: OFF
+Number of sequences: 1024
+Throughput: 637.044743 (sequences/sec)
+Validation: PASSED!
+Weighted E2E latency: 183.897700 (ms)
+Grading E2E latency: 183.897700 (ms)
+Mismatched requests: 0/1024
+
+Implementation c0bf31fd2638eb3ec4ea058420029776f0afa9ad
+Executable SHA-256 c6f58278fc2da717e66bdc9f61f8e08ec26b1719adc5f28da322c25ed11c344a
+Slurm allocation 100265
+./run.sh -v -n 1024 --seed 1834304344 -o /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-1834304344-lFX083/outputs.bin
+Validation: ON
+Warm-up: OFF
+Number of sequences: 1024
+Throughput: 634.673970 (sequences/sec)
+Validation: PASSED!
+Weighted E2E latency: 187.428520 (ms)
+Grading E2E latency: 187.428520 (ms)
+Mismatched requests: 0/1024
+
+Implementation 4adcac64658cbef9c2cf03db9195f24f569c2354
+Executable SHA-256 a2bbc0888b568216a7bc193ea2b9f8f13f7df8cb37c18f528a35faa3eae76fb8
+Slurm allocation 100258
+./run.sh -v -n 1024 --seed 42 -o /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-42-uRlBXk/outputs.bin
+Validation: ON
+Warm-up: OFF
+Number of sequences: 1024
+Throughput: 653.836943 (sequences/sec)
+Validation: PASSED!
+Weighted E2E latency: 142.981161 (ms)
+Grading E2E latency: 142.981161 (ms)
+Mismatched requests: 0/1024
+
+Implementation 4adcac64658cbef9c2cf03db9195f24f569c2354
+Executable SHA-256 a2bbc0888b568216a7bc193ea2b9f8f13f7df8cb37c18f528a35faa3eae76fb8
+Slurm allocation 100259
+./run.sh -v -n 1024 --seed 73 -o /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-73-Tu2187/outputs.bin
+Validation: ON
+Warm-up: OFF
+Number of sequences: 1024
+Throughput: 653.707680 (sequences/sec)
+Validation: PASSED!
+Weighted E2E latency: 148.465007 (ms)
+Grading E2E latency: 148.465007 (ms)
+Mismatched requests: 0/1024
+
+Implementation 4adcac64658cbef9c2cf03db9195f24f569c2354
+Executable SHA-256 a2bbc0888b568216a7bc193ea2b9f8f13f7df8cb37c18f528a35faa3eae76fb8
+Slurm allocation 100260
+./run.sh -v -n 1024 --seed 1352393831 -o /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-1352393831-8eV3aN/outputs.bin
+Validation: ON
+Warm-up: OFF
+Number of sequences: 1024
+Throughput: 655.273050 (sequences/sec)
+Validation: PASSED!
+Weighted E2E latency: 144.297564 (ms)
+Grading E2E latency: 144.297564 (ms)
+Mismatched requests: 0/1024
+
+Implementation 4adcac64658cbef9c2cf03db9195f24f569c2354
+Executable SHA-256 a2bbc0888b568216a7bc193ea2b9f8f13f7df8cb37c18f528a35faa3eae76fb8
+Slurm allocation 100261
+./run.sh -v -n 1024 --seed 1491460648 -o /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-1491460648-Bu1raO/outputs.bin
+Validation: ON
+Warm-up: OFF
+Number of sequences: 1024
+Throughput: 645.584955 (sequences/sec)
+Validation: PASSED!
+Weighted E2E latency: 141.859161 (ms)
+Grading E2E latency: 141.859161 (ms)
+Mismatched requests: 0/1024
+
+Implementation 4adcac64658cbef9c2cf03db9195f24f569c2354
+Executable SHA-256 a2bbc0888b568216a7bc193ea2b9f8f13f7df8cb37c18f528a35faa3eae76fb8
+Slurm allocation 100263
+./run.sh -v -n 1024 --seed 1834304344 -o /home/n8/mc43/mc-project/obj/benchmarks/runs/defaults-1834304344-M1E73G/outputs.bin
+Validation: ON
+Warm-up: OFF
+Number of sequences: 1024
+Throughput: 647.507789 (sequences/sec)
+Validation: PASSED!
+Weighted E2E latency: 146.222835 (ms)
+Grading E2E latency: 146.222835 (ms)
+Mismatched requests: 0/1024
