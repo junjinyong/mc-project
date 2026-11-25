@@ -1,0 +1,117 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -689,6 +689,77 @@
+     packed[offset+256] = __float2half_rn(x - __half2float(hi));
+ }
+ 
++// A lane owns eight FP16 values of a 16x16 tile. Store its two A
++// row groups or its two B column groups together for a 128-bit load.
++template<bool activation>
++__device__ int fragment_offset(int row, int col) {
++    const int lane = (row % 8) * 4 + (col % 8) / 2;
++    const int row_half = (row % 16) / 8, col_half = (col % 16) / 8;
++    const int pair = activation ? 2*col_half + row_half : 2*row_half + col_half;
++    return lane*8 + pair*2 + col%2;
++}
++
++__device__ void mma_half_tile(float* accum, const uint4& a, unsigned b0, unsigned b1) {
++    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
++        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
++        : "+f"(accum[0]), "+f"(accum[1]), "+f"(accum[2]), "+f"(accum[3])
++        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
++}
++__global__ void pack_qo_weight(const float* weight, __half* packed, int n, int k, float scale) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n*k) return;
++    const int row = i / k, col = i % k;
++    const int tile = (row/16) * (k/16) + col/16;
++    packed[tile*256 + fragment_offset<false>(row,col)] = __float2half_rn(weight[i] * scale);
++}
++
++__global__ void pack_qo_input(const float* input, __half* packed, int m, int k) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    const int row = i / k, col = i % k;
++    if (row >= ((m+15)/16)*16) return;
++    const float x = row < m ? input[i] : 0.0f;
++    const __half hi = __float2half_rn(x);
++    const int tile = (row/16) * (k/16) + col/16;
++    const int offset = tile*512 + fragment_offset<true>(row,col);
++    packed[offset] = hi;
++    packed[offset+256] = __float2half_rn(x - __half2float(hi));
++}
++
++
++// Reuse one vectorized activation fragment across two adjacent N tiles in registers.
++__global__ void register_qo(const uint4* x,const uint4* w,float* partial,int mt,int nt,int kt) {
++    const int m=blockIdx.y,n=blockIdx.x*8+(threadIdx.x/32)*2,lane=threadIdx.x%32;
++    const int first=blockIdx.z*kt/gridDim.z,end=(blockIdx.z+1)*kt/gridDim.z;
++    float total[2][8]{};
++    for (int base=first;base<end;base+=8) {
++        float hi[2][8]{},lo[2][8]{};
++        for(int p=base;p<min(base+8,end);++p) {
++            const uint4 a=x[(m*kt+p)*64+lane], resid=x[(m*kt+p)*64+32+lane];
++            #pragma unroll
++            for (int j=0;j<2;++j) {
++                const uint4 b=w[((n+j)*kt+p)*32+lane];
++                mma_half_tile(hi[j],a,b.x,b.y);
++                mma_half_tile(hi[j]+4,a,b.z,b.w);
++                mma_half_tile(lo[j],resid,b.x,b.y);
++                mma_half_tile(lo[j]+4,resid,b.z,b.w);
++            }
++        }
++        #pragma unroll
++        for (int j=0;j<2;++j)
++            #pragma unroll
++            for (int i=0;i<8;++i) total[j][i]+=hi[j][i]+lo[j][i];
++    }
++    #pragma unroll
++    for (int j=0;j<2;++j) {
++        float* out=partial+((blockIdx.z*mt+m)*nt+n+j)*256+(lane/4)*16+lane%4*2;
++        #pragma unroll
++        for(int h=0;h<2;++h) {
++            *reinterpret_cast<float2*>(out+h*8)=make_float2(total[j][4*h],total[j][4*h+1]);
++            *reinterpret_cast<float2*>(out+h*8+128)=make_float2(total[j][4*h+2],total[j][4*h+3]);
++        }
++    }
++}
++
+ enum class Projection { dense, expert_gate_up, expert_down };
+ 
+ template<Projection mode>
+@@ -747,7 +818,8 @@
+ }
+ 
+ struct PackedMatrix::Storage {
+-    Storage(std::size_t count) : weight(count) {}
++    Storage(std::size_t count, bool qo) : weight(count), native(qo ? count : 0) {}
++    cuda_ops::DeviceBuffer<__half> native;
+     cuda_ops::DeviceBuffer<__half> weight;
+     int n = 0, k = 0;
+     float inverse_scale = 1.0f;
+@@ -762,7 +834,9 @@
+     int exponent = 0;
+     std::frexp(maximum, &exponent);
+     const float scale = std::ldexp(1.0f, std::clamp(14-exponent,-80,80));
+-    auto storage = std::make_shared<Storage>(matrix.host.size());
++    const bool qo=(k==4096 && n==2048) || (k==2048 && n==4096);
++    auto storage = std::make_shared<Storage>(matrix.host.size(),qo);
++    if (qo) pack_qo_weight<<<(matrix.host.size()+255)/256,256>>>(matrix.device_data,storage->native.get(),n,k,scale);
+     storage->n = n; storage->k = k; storage->inverse_scale = 1.0f / scale;
+     pack_matrix_tiles<<<(matrix.host.size()+255)/256,256>>>(matrix.device_data, storage->weight.get(), n, k, scale);
+     cuda_ops::check(cudaGetLastError(), "pack tensor core weights");
+@@ -776,8 +850,15 @@
+     const int splits = std::min(std::max(1, kt/8), (512+blocks-1)/blocks);
+     cuda_ops::DeviceBuffer<__half> input(std::size_t(mt)*kt*512);
+     cuda_ops::DeviceBuffer<float> partial(std::size_t(splits)*mt*nt*256);
++    if (storage_->native.get() && rows>16) {
++        pack_qo_input<<<(mt*16*k+255)/256,256,0,cuda_ops::forward_stream()>>>(x,input.get(),rows,k);
++        register_qo<<<dim3(nt/8,mt,splits),128,0,cuda_ops::forward_stream()>>>(
++            reinterpret_cast<const uint4*>(input.get()),reinterpret_cast<const uint4*>(storage_->native.get()),
++            partial.get(),mt,nt,kt);
++    } else {
+     pack_activation_tiles<<<(mt*16*k+255)/256,256,0,cuda_ops::forward_stream()>>>(x,input.get(),rows,k);
+     tensor_core_projection<Projection::dense><<<dim3((nt+3)/4,mt,splits),128,0,cuda_ops::forward_stream()>>>(input.get(),storage_->weight.get(),partial.get(),nt,kt,mt,nullptr,nullptr,nullptr);
++    }
+     finish_projection<<<(rows*n+255)/256,256,0,cuda_ops::forward_stream()>>>(partial.get(),bias,y,rows,n,mt,splits,storage_->inverse_scale);
+     cuda_ops::check(cudaGetLastError(), "tensor core projection");
+     return true;

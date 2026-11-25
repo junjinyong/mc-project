@@ -20,7 +20,7 @@ for log in sorted(root.glob("*/*.log")):
     latency = re.search(r"^Weighted E2E latency: ([\d.]+)",raw,re.M)
     mismatches = re.search(r"^Mismatched requests: (\d+)/1024",raw,re.M)
     grading = re.search(r"^Grading E2E latency: ([\d.]+)",raw,re.M)
-    if latency and mismatches and log.parent.name not in args.exclude_jobs:
+    if latency and mismatches and "Validation: PASSED!" in raw and log.parent.name not in args.exclude_jobs:
         rows.append((log.parent.name, int(pos), int(seed), name, float(latency[1]), int(mismatches[1]),
                      float(grading[1]) if grading else None, raw.split()[0]))
 if args.ledger:

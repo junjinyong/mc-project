@@ -1,0 +1,72 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -734,6 +734,40 @@
+                             total,16,wmma::mem_row_major);
+ }
+ 
++// One block computes a 64-by-64 output tile with four-by-four FP32 accumulators per thread.
++__global__ void fp32_qo(const float* x, const float* weight, const float* bias,
++                        float* y, int m, int n, int k) {
++    __shared__ float a[64][17], b[16][65];
++    const int tx=threadIdx.x, ty=threadIdx.y, tid=ty*16+tx;
++    const int r0=blockIdx.y*64, c0=blockIdx.x*64;
++    float sum[4][4] = {};
++    for (int kk=0; kk<k; kk+=16) {
++        #pragma unroll
++        for (int j=0; j<4; ++j) {
++            const int r=tid/16+16*j, d=tid%16;
++            a[r][d] = r0+r<m ? x[(r0+r)*k+kk+d] : 0.0f;
++            b[d][r] = weight[(c0+r)*k+kk+d];
++        }
++        __syncthreads();
++        #pragma unroll
++        for (int d=0; d<16; ++d) {
++            #pragma unroll
++            for (int i=0; i<4; ++i)
++                #pragma unroll
++                for (int j=0; j<4; ++j)
++                    sum[i][j] = fmaf(a[ty+16*i][d], b[d][tx+16*j], sum[i][j]);
++        }
++        __syncthreads();
++    }
++    #pragma unroll
++    for (int i=0; i<4; ++i) if (r0+ty+16*i<m)
++        #pragma unroll
++        for (int j=0; j<4; ++j) {
++            const int col=c0+tx+16*j;
++            y[(r0+ty+16*i)*n+col]=sum[i][j]+(bias ? bias[col] : 0.0f);
++        }
++}
++
+ __global__ void finish_projection(const float* partial, const float* bias, float* output,
+                                   int m, int n, int mt, int splits, float inverse_scale) {
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+@@ -749,6 +783,7 @@
+ struct PackedMatrix::Storage {
+     Storage(std::size_t count) : weight(count) {}
+     cuda_ops::DeviceBuffer<__half> weight;
++    const float* original = nullptr;
+     int n = 0, k = 0;
+     float inverse_scale = 1.0f;
+ };
+@@ -763,6 +798,7 @@
+     std::frexp(maximum, &exponent);
+     const float scale = std::ldexp(1.0f, std::clamp(14-exponent,-80,80));
+     auto storage = std::make_shared<Storage>(matrix.host.size());
++    storage->original = matrix.device_data;
+     storage->n = n; storage->k = k; storage->inverse_scale = 1.0f / scale;
+     pack_matrix_tiles<<<(matrix.host.size()+255)/256,256>>>(matrix.device_data, storage->weight.get(), n, k, scale);
+     cuda_ops::check(cudaGetLastError(), "pack tensor core weights");
+@@ -772,6 +808,12 @@
+ bool PackedMatrix::project(const float* x, const float* bias, float* y, std::size_t rows) const {
+     if (!storage_ || !rows) return false;
+     const int n = storage_->n, k = storage_->k, mt = (rows+15)/16, nt = n/16, kt = k/16;
++    if (rows>16 && ((k==4096 && n==2048) || (k==2048 && n==4096))) {
++        fp32_qo<<<dim3(n/64,(rows+63)/64),dim3(16,16),0,cuda_ops::forward_stream()>>>(
++            x,storage_->original,bias,y,rows,n,k);
++        cuda_ops::check(cudaGetLastError(),"FP32 Q/O");
++        return true;
++    }
+     const int blocks = mt*((nt+3)/4);
+     const int splits = std::min(std::max(1, kt/8), (512+blocks-1)/blocks);
+     cuda_ops::DeviceBuffer<__half> input(std::size_t(mt)*kt*512);

@@ -15,6 +15,7 @@ for spec in "$@"; do
     case "$label" in
         off|fifo|lru) exe="$root/prefix/main"; MC_PREFIX_CACHE=$label ;;
         trace-prefix-off|trace-prefix-fifo) exe="$root/trace-prefix/main"; MC_PREFIX_CACHE=${label##*-} ;;
+        fifo-*) MC_PREFIX_CACHE=fifo ;;
         base) exe="$PWD/obj/benchmarks/builds/release-4adcac6/main" ;;
     esac
     log="$out/$((++index))-$seed-$label.log"

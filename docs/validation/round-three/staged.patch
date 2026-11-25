@@ -1,0 +1,61 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -734,6 +734,48 @@
+                             total,16,wmma::mem_row_major);
+ }
+ 
++// Stage eight K tiles. The four output warps share both activation components.
++__global__ void staged_qo(const __half* input, const __half* weight, float* partial,
++                          int nt, int kt, int mt) {
++    using Acc = wmma::fragment<wmma::accumulator,16,16,16,float>;
++    __shared__ __align__(32) __half activ[8][512], weights[4][8][256];
++    const int warp = threadIdx.x/32, tile_m = blockIdx.y, first_n = blockIdx.x*4;
++    const int start = blockIdx.z*kt/gridDim.z, stop = (blockIdx.z+1)*kt/gridDim.z;
++    Acc total;
++    wmma::fill_fragment(total,0.0f);
++    for (int base=start; base<stop; base+=8) {
++        const int depth = min(8,stop-base);
++        for (int v=threadIdx.x; v<depth*64; v+=blockDim.x) {
++            const int k=v/64, i=v%64*8;
++            reinterpret_cast<int4*>(activ[k])[i/8] =
++                reinterpret_cast<const int4*>(input+((tile_m*kt+base+k)*512))[i/8];
++        }
++        for (int v=threadIdx.x; v<4*depth*32; v+=blockDim.x) {
++            const int n=v/(depth*32), k=v/32%depth, i=v%32;
++            reinterpret_cast<int4*>(weights[n][k])[i] =
++                reinterpret_cast<const int4*>(weight+(((first_n+n)*kt+base+k)*256))[i];
++        }
++        __syncthreads();
++        Acc high, low;
++        wmma::fill_fragment(high,0.0f);
++        wmma::fill_fragment(low,0.0f);
++        for (int k=0; k<depth; ++k) {
++            wmma::fragment<wmma::matrix_a,16,16,16,__half,wmma::row_major> a, residual;
++            wmma::fragment<wmma::matrix_b,16,16,16,__half,wmma::col_major> b;
++            wmma::load_matrix_sync(a, activ[k],16);
++            wmma::load_matrix_sync(residual, activ[k]+256,16);
++            wmma::load_matrix_sync(b, weights[warp][k],16);
++            wmma::mma_sync(high,a,b,high);
++            wmma::mma_sync(low,residual,b,low);
++        }
++        #pragma unroll
++        for (int i=0;i<total.num_elements;++i) total.x[i]+=high.x[i]+low.x[i];
++        __syncthreads();
++    }
++    wmma::store_matrix_sync(partial+((blockIdx.z*mt+tile_m)*nt+first_n+warp)*256,
++                            total,16,wmma::mem_row_major);
++}
++
+ __global__ void finish_projection(const float* partial, const float* bias, float* output,
+                                   int m, int n, int mt, int splits, float inverse_scale) {
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+@@ -777,6 +819,9 @@
+     cuda_ops::DeviceBuffer<__half> input(std::size_t(mt)*kt*512);
+     cuda_ops::DeviceBuffer<float> partial(std::size_t(splits)*mt*nt*256);
+     pack_activation_tiles<<<(mt*16*k+255)/256,256,0,cuda_ops::forward_stream()>>>(x,input.get(),rows,k);
++    if (rows>16 && ((k==4096 && n==2048) || (k==2048 && n==4096)))
++        staged_qo<<<dim3(nt/4,mt,splits),128,0,cuda_ops::forward_stream()>>>(input.get(),storage_->weight.get(),partial.get(),nt,kt,mt);
++    else
+     tensor_core_projection<Projection::dense><<<dim3((nt+3)/4,mt,splits),128,0,cuda_ops::forward_stream()>>>(input.get(),storage_->weight.get(),partial.get(),nt,kt,mt,nullptr,nullptr,nullptr);
+     finish_projection<<<(rows*n+255)/256,256,0,cuda_ops::forward_stream()>>>(partial.get(),bias,y,rows,n,mt,splits,storage_->inverse_scale);
+     cuda_ops::check(cudaGetLastError(), "tensor core projection");

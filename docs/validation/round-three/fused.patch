@@ -1,0 +1,93 @@
+--- a/include/tensor.h
++++ b/include/tensor.h
+@@ -163,7 +163,8 @@
+ 
+ namespace tensor_ops {
+ void project_experts(const ExpertTile* jobs, const int* count, int capacity,
+-                     const PackedExperts* weights, const float* input, float* slots);
++                     const PackedExperts* weights, const float* input, float* output,
++                     const int* packed_rows, int rows, bool residual);
+ void project_device(const float* input, TensorInput weight, const float* bias, float* output, std::size_t rows);
+ void norm_device(const float* input, TensorInput weight, TensorInput bias, float* output, std::size_t rows);
+ void residual_norm_device(float* hidden, const float* update, TensorInput weight, TensorInput bias,
+--- a/src/layer.cu
++++ b/src/layer.cu
+@@ -363,7 +363,7 @@
+ namespace {
+ constexpr int routed_rows = 16;
+ 
+-__global__ void make_routed_tiles(const int* selected, int choices, ExpertTile* tiles, int* tile_count) {
++__global__ void make_routed_tiles(const int* selected, int choices, ExpertTile* tiles, int* tile_count, int* packed_rows) {
+     __shared__ int counts[mc26::NUM_EXPERTS], starts[mc26::NUM_EXPERTS];
+     const int e = threadIdx.y, lane = threadIdx.x;
+     int count = 0;
+@@ -395,6 +395,7 @@
+                 tile.count = min(routed_rows, count-index);
+             }
+             tile.slot[index % routed_rows] = i;
++            packed_rows[i] = starts[e]*routed_rows + index;
+         }
+         prior += __popc(mask);
+     }
+@@ -419,15 +420,13 @@
+     void project(const float* input, const float* router, float* output, std::size_t rows, bool residual) const {
+         const int choices = 2 * rows;
+         const int capacity = std::min(choices, int(mc26::NUM_EXPERTS) + choices / routed_rows);
+-        cuda_ops::DeviceBuffer<int> selected(choices), count(1);
++        cuda_ops::DeviceBuffer<int> selected(choices), count(1), packed_rows(choices);
+         cuda_ops::DeviceBuffer<ExpertTile> jobs(capacity);
+-        cuda_ops::DeviceBuffer<float> slots(choices * mc26::HIDDEN_SIZE);
++
+         project_and_route<<<rows,dim3(32,mc26::NUM_EXPERTS),0,cuda_ops::forward_stream()>>>(input, router, selected.get());
+-        make_routed_tiles<<<1,dim3(32,mc26::NUM_EXPERTS),0,cuda_ops::forward_stream()>>>(selected.get(), choices, jobs.get(), count.get());
+-        tensor_ops::project_experts(jobs.get(), count.get(), capacity, table.get(), input, slots.get());
+-        const auto elements = rows * mc26::HIDDEN_SIZE;
+-        if (residual) combine_slots<true><<<(elements+255)/256,256,0,cuda_ops::forward_stream()>>>(slots.get(),output,mc26::HIDDEN_SIZE,elements);
+-        else combine_slots<false><<<(elements+255)/256,256,0,cuda_ops::forward_stream()>>>(slots.get(),output,mc26::HIDDEN_SIZE,elements);
++        make_routed_tiles<<<1,dim3(32,mc26::NUM_EXPERTS),0,cuda_ops::forward_stream()>>>(selected.get(), choices, jobs.get(), count.get(), packed_rows.get());
++        tensor_ops::project_experts(jobs.get(),count.get(),capacity,table.get(),input,output,
++                                    packed_rows.get(),rows,residual);
+         cuda_ops::check(cudaGetLastError(), "grouped experts");
+     }
+ };
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -832,10 +832,27 @@
+         output[jobs[tile].slot[row]*n + col] = sum * weights->down[expert].inverse_scale;
+     }
+ }
++// Scatter metadata inverts expert routing once; one thread can then finish both choices.
++__global__ void combine_down(const ExpertTile* jobs,const PackedExperts* weights,const int* packed_rows,
++                             const float* partial,float* output,int elements,bool residual) {
++    constexpr int n=mc26::HIDDEN_SIZE;
++    const int i=blockIdx.x*blockDim.x+threadIdx.x;
++    if(i>=elements) return;
++    const int col=i%n;
++    float value[2];
++    #pragma unroll
++    for (int c=0;c<2;++c) {
++        const int packed=packed_rows[2*(i/n)+c], tile=packed/16, row=packed%16;
++        value[c]=partial[tile*16*n+(col/16)*256+row*16+col%16]*weights->down[jobs[tile].expert].inverse_scale;
++    }
++    const float sum=0.5f*value[0]+0.5f*value[1];
++    output[i]=residual ? output[i]+sum : sum;
++}
+ }
+ 
+ void tensor_ops::project_experts(const ExpertTile* jobs, const int* count, int capacity,
+-                                 const PackedExperts* weights, const float* input, float* slots) {
++                                 const PackedExperts* weights, const float* input, float* output,
++                                 const int* packed_rows, int rows, bool residual) {
+     constexpr int hidden = mc26::HIDDEN_SIZE, inner = mc26::EXPERT_INTERMEDIATE_SIZE;
+     constexpr int gate_tiles = 2*inner/16, down_tiles = hidden/16;
+     const int splits = std::min(16, (512 + capacity*(gate_tiles/4)-1)/(capacity*(gate_tiles/4)));
+@@ -849,7 +866,7 @@
+         jobs,count,weights,partial.get(),middle.get(),nullptr,capacity,splits);
+     tensor_core_projection<Projection::expert_down><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
+         middle.get(),nullptr,partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
+-    finish_experts<false><<<dim3(16*hidden/256,capacity),256,0,cuda_ops::forward_stream()>>>(
+-        jobs,count,weights,partial.get(),nullptr,slots,capacity,1);
++    combine_down<<<(rows*hidden+255)/256,256,0,cuda_ops::forward_stream()>>>(
++        jobs,weights,packed_rows,partial.get(),output,rows*hidden,residual);
+     cuda_ops::check(cudaGetLastError(), "tensor core expert projections");
+ }

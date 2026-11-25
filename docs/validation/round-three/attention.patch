@@ -1,0 +1,54 @@
+--- a/src/layer.cu
++++ b/src/layer.cu
+@@ -114,15 +114,17 @@
+         v = cache.values;
+         count = cache.position + 1;
+     }
+-    __shared__ float keys[window][dim+1], queries[group][dim], weights[group][window];
++    union HeadTile { float keys[window][dim+1]; float4 values[window][dim/4]; };
++    __shared__ HeadTile tile;
++    __shared__ float queries[group][dim], weights[group][window];
+     const float* query = q + (row*mc26::NUM_ATTENTION_HEADS + qh)*dim;
+     for (int d = lane; d < dim; d += 32) queries[head][d] = query[d];
+     for (int pos = head; pos < count; pos += group) {
+         const float4 key = reinterpret_cast<const float4*>(k + pos*kv_width + kh*dim)[lane];
+-        keys[pos][4*lane] = key.x;
+-        keys[pos][4*lane+1] = key.y;
+-        keys[pos][4*lane+2] = key.z;
+-        keys[pos][4*lane+3] = key.w;
++        tile.keys[pos][4*lane] = key.x;
++        tile.keys[pos][4*lane+1] = key.y;
++        tile.keys[pos][4*lane+2] = key.z;
++        tile.keys[pos][4*lane+3] = key.w;
+     }
+     __syncthreads();
+     float score[window/32];
+@@ -133,11 +135,14 @@
+         float dot = 0.0f;
+         if (pos < count) {
+             #pragma unroll 8
+-            for (int d = 0; d < dim; ++d) dot += queries[head][d]*keys[pos][d];
++            for (int d = 0; d < dim; ++d) dot += queries[head][d]*tile.keys[pos][d];
+         }
+         score[chunk] = dot/sqrtf(float(dim));
+         if (pos < count) maximum = fmaxf(maximum,score[chunk]);
+     }
++    __syncthreads();  // The key tile can now be reused to broadcast values to four query heads.
++    for (int pos=head;pos<count;pos+=group)
++        tile.values[pos][lane]=reinterpret_cast<const float4*>(v+pos*kv_width+kh*dim)[lane];
+     for (int shift=16;shift;shift/=2) maximum = fmaxf(maximum,__shfl_xor_sync(0xffffffffu,maximum,shift));
+     #pragma unroll
+     for (int chunk=0;chunk<window/32;++chunk) {
+@@ -149,10 +154,10 @@
+     if (!lane) for (int pos=0;pos<count;++pos) sum += weights[head][pos];
+     const float denominator = __shfl_sync(0xffffffffu,sum,0);
+     for (int pos=lane;pos<count;pos+=32) weights[head][pos] /= denominator;
+-    __syncwarp();
++    __syncthreads();
+     float4 context{};
+     for (int pos=0;pos<count;++pos) {
+-        const float4 value = reinterpret_cast<const float4*>(v + pos*kv_width + kh*dim)[lane];
++        const float4 value = tile.values[pos][lane];
+         const float w = weights[head][pos];
+         context.x += w*value.x; context.y += w*value.y;
+         context.z += w*value.z; context.w += w*value.w;

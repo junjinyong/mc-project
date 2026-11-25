@@ -1,0 +1,50 @@
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -11,6 +11,8 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <future>
++#include <thread>
++#include <chrono>
+ #include <stdexcept>
+ #include <utility>
+ 
+@@ -300,7 +302,7 @@
+     std::map<std::pair<int, std::size_t>, std::deque<Prompt>> ready;
+     std::mutex mutex;
+ 
+-    bool take(std::size_t limit, std::vector<std::vector<int>>& inputs, std::vector<std::size_t>& ids) {
++    bool take(bool express, std::size_t limit, std::vector<std::vector<int>>& inputs, std::vector<std::size_t>& ids) {
+         std::lock_guard<std::mutex> lock(mutex);
+         const std::size_t pending = online_pending_requests();
+         if (pending || ready.empty()) {
+@@ -313,6 +315,14 @@
+         }
+         inputs.clear();
+         ids.clear();
++        if (express && !ready.empty()) {
++            if (-ready.begin()->first.first >= 5) limit=std::min<std::size_t>(4,limit);
++            else {
++                std::size_t waiting=0;
++                for (const auto& bucket : ready) waiting+=bucket.second.size();
++                if (waiting<limit) return true;  // Other workers serve the ordinary queue.
++            }
++        }
+         while (!ready.empty() && ids.size() < limit) {
+             auto first = ready.begin();
+             auto& bucket = first->second;
+@@ -328,7 +338,13 @@
+ void PhiTinyMoEModel::serve_queue(ReadyQueue& queue, int worker, std::size_t steps, std::size_t limit) const {
+     std::vector<std::vector<int>> inputs;
+     std::vector<std::size_t> ids;
+-    while (queue.take(limit, inputs, ids)) {
++    int workers=0;
++    MPI_Comm_size(MPI_COMM_WORLD,&workers);
++    while (queue.take(worker==0 && workers>1,limit, inputs, ids)) {
++        if (ids.empty()) {
++            std::this_thread::sleep_for(std::chrono::microseconds(100));
++            continue;
++        }
+         if (worker == 0) {
+             decode_batch(std::move(inputs), steps, [&](std::size_t slot, Tensor&& logits, std::vector<int>&& tokens) {
+                 submit_result(ids[slot], std::move(logits), std::move(tokens));

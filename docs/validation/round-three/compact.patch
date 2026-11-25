@@ -1,0 +1,202 @@
+--- a/include/tensor.h
++++ b/include/tensor.h
+@@ -145,6 +145,7 @@
+ struct PackedWeightView {
+     const void* data;
+     float inverse_scale;
++    const unsigned* codes;
+ };
+ struct PackedExperts {
+     PackedWeightView gate[16], up[16], down[16];
+@@ -153,7 +154,7 @@
+ class PackedMatrix {
+ public:
+     PackedMatrix() = default;
+-    explicit PackedMatrix(TensorInput matrix);
++    explicit PackedMatrix(TensorInput matrix, bool compress=false);
+     PackedWeightView view() const;
+     bool project(const float* x, const float* bias, float* y, std::size_t rows) const;
+ private:
+@@ -163,7 +164,7 @@
+ 
+ namespace tensor_ops {
+ void project_experts(const ExpertTile* jobs, const int* count, int capacity,
+-                     const PackedExperts* weights, const float* input, float* slots);
++                     const PackedExperts* weights, const float* input, float* slots, int rows);
+ void project_device(const float* input, TensorInput weight, const float* bias, float* output, std::size_t rows);
+ void norm_device(const float* input, TensorInput weight, TensorInput bias, float* output, std::size_t rows);
+ void residual_norm_device(float* hidden, const float* update, TensorInput weight, TensorInput bias,
+--- a/src/layer.cu
++++ b/src/layer.cu
+@@ -424,7 +424,7 @@
+         cuda_ops::DeviceBuffer<float> slots(choices * mc26::HIDDEN_SIZE);
+         project_and_route<<<rows,dim3(32,mc26::NUM_EXPERTS),0,cuda_ops::forward_stream()>>>(input, router, selected.get());
+         make_routed_tiles<<<1,dim3(32,mc26::NUM_EXPERTS),0,cuda_ops::forward_stream()>>>(selected.get(), choices, jobs.get(), count.get());
+-        tensor_ops::project_experts(jobs.get(), count.get(), capacity, table.get(), input, slots.get());
++        tensor_ops::project_experts(jobs.get(), count.get(), capacity, table.get(), input, slots.get(), rows);
+         const auto elements = rows * mc26::HIDDEN_SIZE;
+         if (residual) combine_slots<true><<<(elements+255)/256,256,0,cuda_ops::forward_stream()>>>(slots.get(),output,mc26::HIDDEN_SIZE,elements);
+         else combine_slots<false><<<(elements+255)/256,256,0,cuda_ops::forward_stream()>>>(slots.get(),output,mc26::HIDDEN_SIZE,elements);
+@@ -446,7 +446,7 @@
+             auto& expert = experts_[e];
+             auto pack = [&](ModelWeight& weight, int index) {
+                 auto& dest = device->packed[3 * e + index];
+-                dest = PackedMatrix(TensorInput(weight));
++                dest = PackedMatrix(TensorInput(weight), index != 2);
+                 weight.release_device_copy();
+                 return dest.view();
+             };
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -689,21 +689,61 @@
+     packed[offset+256] = __float2half_rn(x - __half2float(hi));
+ }
+ 
++// The common scaled BF16 values have three zero fraction bits and a set
++// exponent high bit in FP16. Pack eight exact values into three words.
++// A sentinel keeps arbitrary values on the ordinary 16-bit path.
++__device__ unsigned pack_pair(unsigned pair) {
++    const unsigned c = ((pair >> 3)&0x07ff07ffu) | ((pair >> 4)&0x08000800u);
++    return (c&0xfffu) | ((c>>4)&0xfff000u);
++}
++
++__global__ void compress_fragments(const uint4* weights, unsigned* encoded, int fragments) {
++    const int i = blockIdx.x*blockDim.x+threadIdx.x;
++    if (i >= fragments) return;
++    const uint4 v = weights[i];
++    unsigned* dst = encoded + (i/32)*96 + i%32;
++    const unsigned joined = v.x|v.y|v.z|v.w, common = v.x&v.y&v.z&v.w;
++    const bool normal = (common&0x40004000u)==0x40004000u && !(joined&0x00070007u);
++    const unsigned p0=pack_pair(v.x), p1=pack_pair(v.y), p2=pack_pair(v.z), p3=pack_pair(v.w);
++    const unsigned w0 = p0 | (p1<<24);
++    dst[0] = normal ? w0 : 0xffffffffu;
++    dst[32] = (p1>>8) | (p2<<16);
++    dst[64] = (p2>>16) | (p3<<8);
++}
++
++__device__ __forceinline__ unsigned expand_pair(unsigned packed) {
++    const unsigned pair = (packed&0xfffu) | ((packed<<4)&0x0fff0000u);
++    return ((pair<<3)+0x40004000u) | 0x40004000u;
++}
++
++__device__ __forceinline__ uint4 read_fragment(const unsigned* words, const uint4* original) {
++    const unsigned w0=words[0];
++    if (w0==0xffffffffu) return *original;
++    const unsigned w1=words[32], w2=words[64];
++    return make_uint4(expand_pair(w0), expand_pair(__funnelshift_r(w0,w1,24)),
++                      expand_pair(__funnelshift_r(w1,w2,16)), expand_pair(w2>>8));
++}
++
++
+ enum class Projection { dense, expert_gate_up, expert_down };
+ 
+-template<Projection mode>
++template<Projection mode, bool compact=false>
+ __global__ void tensor_core_projection(const __half* input, const __half* weight, float* partial,
+                                        int nt, int kt, int mt, const ExpertTile* jobs,
+                                        const int* count, const PackedExperts* experts) {
+     const int tile_n = blockIdx.x * 4 + threadIdx.x/32;
+     if (tile_n >= nt) return;
+     const int tile_m = blockIdx.y;
++    const unsigned* codes=nullptr;
++    __shared__ __align__(32) __half decoded[compact ? 4 : 1][compact ? 256 : 1];
+     int weight_tile = tile_n;
+     if constexpr (mode != Projection::dense) {
+         if (tile_m >= *count) return;
+         const int e = jobs[tile_m].expert;
+         if constexpr (mode == Projection::expert_gate_up) {
+-            weight = static_cast<const __half*>(tile_n < nt/2 ? experts->gate[e].data : experts->up[e].data);
++            const auto view=tile_n < nt/2 ? experts->gate[e] : experts->up[e];
++            weight=static_cast<const __half*>(view.data);
++            if constexpr(compact) codes=view.codes;
+             weight_tile = tile_n % (nt/2);
+         } else {
+             weight = static_cast<const __half*>(experts->down[e].data);
+@@ -723,7 +763,18 @@
+             const __half* x = input + (tile_m*kt + p)*512;
+             wmma::load_matrix_sync(a, x, 16);
+             wmma::load_matrix_sync(residual, x+256, 16);
+-            wmma::load_matrix_sync(b, weight + (weight_tile*kt+p)*256, 16);
++            const int wi=weight_tile*kt+p;
++            if constexpr(compact) {
++                const int lane=threadIdx.x%32, warp=threadIdx.x/32;
++                // Each lane expands its own eight exact weights. Share only within its warp.
++                reinterpret_cast<uint4*>(decoded[warp])[lane]=read_fragment(
++                    codes+wi*96+lane,reinterpret_cast<const uint4*>(weight+wi*256)+lane);
++                __syncwarp();
++                wmma::load_matrix_sync(b,decoded[warp],16);
++                __syncwarp();
++            } else {
++                wmma::load_matrix_sync(b, weight+wi*256,16);
++            }
+             wmma::mma_sync(high,a,b,high);
+             wmma::mma_sync(low,residual,b,low);
+         }
+@@ -747,13 +798,14 @@
+ }
+ 
+ struct PackedMatrix::Storage {
+-    Storage(std::size_t count) : weight(count) {}
++    Storage(std::size_t count, bool compress) : weight(count), codes(compress ? count/8*3 : 0) {}
++    cuda_ops::DeviceBuffer<unsigned> codes;
+     cuda_ops::DeviceBuffer<__half> weight;
+     int n = 0, k = 0;
+     float inverse_scale = 1.0f;
+ };
+ 
+-PackedMatrix::PackedMatrix(TensorInput matrix) {
++PackedMatrix::PackedMatrix(TensorInput matrix, bool compress) {
+     if (!matrix.device_data || matrix.host.ndim() != 2) return;
+     const int n = matrix.host.size(0), k = matrix.host.size(1);
+     if (n % 16 || k % 16 || !n || !k) return;
+@@ -762,10 +814,16 @@
+     int exponent = 0;
+     std::frexp(maximum, &exponent);
+     const float scale = std::ldexp(1.0f, std::clamp(14-exponent,-80,80));
+-    auto storage = std::make_shared<Storage>(matrix.host.size());
++    auto storage = std::make_shared<Storage>(matrix.host.size(),compress);
+     storage->n = n; storage->k = k; storage->inverse_scale = 1.0f / scale;
+     pack_matrix_tiles<<<(matrix.host.size()+255)/256,256>>>(matrix.device_data, storage->weight.get(), n, k, scale);
+     cuda_ops::check(cudaGetLastError(), "pack tensor core weights");
++    if (compress) {
++        const int groups=matrix.host.size()/8;
++        compress_fragments<<<(groups+255)/256,256>>>(reinterpret_cast<const uint4*>(storage->weight.get()),
++                                                      storage->codes.get(), groups);
++        cuda_ops::check(cudaGetLastError(),"pack gate/up codes");
++    }
+     storage_ = std::move(storage);
+ }
+ 
+@@ -784,7 +842,7 @@
+ }
+ 
+ PackedWeightView PackedMatrix::view() const {
+-    return {storage_->weight.get(), storage_->inverse_scale};
++    return {storage_->weight.get(), storage_->inverse_scale, storage_->codes.get()};
+ }
+ 
+ namespace {
+@@ -835,7 +893,7 @@
+ }
+ 
+ void tensor_ops::project_experts(const ExpertTile* jobs, const int* count, int capacity,
+-                                 const PackedExperts* weights, const float* input, float* slots) {
++                                 const PackedExperts* weights, const float* input, float* slots, int rows) {
+     constexpr int hidden = mc26::HIDDEN_SIZE, inner = mc26::EXPERT_INTERMEDIATE_SIZE;
+     constexpr int gate_tiles = 2*inner/16, down_tiles = hidden/16;
+     const int splits = std::min(16, (512 + capacity*(gate_tiles/4)-1)/(capacity*(gate_tiles/4)));
+@@ -843,8 +901,13 @@
+                                    middle(std::size_t(capacity)*16*inner*2);
+     cuda_ops::DeviceBuffer<float> partial(std::size_t(capacity)*16*std::max(splits*2*inner,hidden));
+     pack_expert_inputs<<<dim3(16*hidden/256,capacity),256,0,cuda_ops::forward_stream()>>>(jobs,count,input,packed.get());
+-    tensor_core_projection<Projection::expert_gate_up><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
++    if (rows==16) {
++        tensor_core_projection<Projection::expert_gate_up,true><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
+         packed.get(),nullptr,partial.get(),gate_tiles,hidden/16,capacity,jobs,count,weights);
++    } else {
++        tensor_core_projection<Projection::expert_gate_up><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
++        packed.get(),nullptr,partial.get(),gate_tiles,hidden/16,capacity,jobs,count,weights);
++    }
+     finish_experts<true><<<dim3(16*inner/256,capacity),256,0,cuda_ops::forward_stream()>>>(
+         jobs,count,weights,partial.get(),middle.get(),nullptr,capacity,splits);
+     tensor_core_projection<Projection::expert_down><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(

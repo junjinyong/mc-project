@@ -1,0 +1,61 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -803,6 +803,42 @@
+     packed[offset+256] = __float2half_rn(value - __half2float(hi));
+ }
+ 
++// Two half warps compute adjacent expert outputs, reading contiguous K fragments.
++__global__ void small_gate_up(const ExpertTile* jobs,const int* count,const PackedExperts* weights,
++                              const float* input,__half* middle) {
++    constexpr int k=mc26::HIDDEN_SIZE, inner=mc26::EXPERT_INTERMEDIATE_SIZE;
++    const int tile=blockIdx.y;
++    if (tile>=*count) return;
++    const int row=blockIdx.z, d=threadIdx.x%16, col=blockIdx.x*16+threadIdx.x/16;
++    const int index=(tile*(inner/16)+col/16)*512+row*16+col%16;
++    if (row>=jobs[tile].count) {
++        if (!d) { middle[index]=__float2half(0.f); middle[index+256]=__float2half(0.f); }
++        return;
++    }
++    const auto gate=weights->gate[jobs[tile].expert], up=weights->up[jobs[tile].expert];
++    const auto off=(col/16)*(k/16)*256+(col%16)*16+d;
++    const __half* g=static_cast<const __half*>(gate.data)+off;
++    const __half* u=static_cast<const __half*>(up.data)+off;
++    const float* x=input+(jobs[tile].slot[row]/2)*k;
++    float a=0,b=0;
++    #pragma unroll 4
++    for (int i=0;i<k/16;++i) {
++        const float val=x[i*16+d];
++        a=fmaf(__half2float(g[i*256]),val,a);
++        b=fmaf(__half2float(u[i*256]),val,b);
++    }
++    for (int shift=8;shift;shift/=2) {
++        a+=__shfl_down_sync(0xffffffffu,a,shift,16);
++        b+=__shfl_down_sync(0xffffffffu,b,shift,16);
++    }
++    if (!d) {
++        a*=gate.inverse_scale; b*=up.inverse_scale;
++        const float val=(a/(1.0f+static_cast<float>(exp(-double(a)))))*b;
++        const __half hi=__float2half_rn(val);
++        middle[index]=hi; middle[index+256]=__float2half_rn(val-__half2float(hi));
++    }
++}
++
+ template<bool activate>
+ __global__ void finish_experts(const ExpertTile* jobs, const int* count, const PackedExperts* weights,
+                                const float* partial, __half* middle, float* output, int capacity, int splits) {
+@@ -842,11 +878,15 @@
+     cuda_ops::DeviceBuffer<__half> packed(std::size_t(capacity)*16*hidden*2),
+                                    middle(std::size_t(capacity)*16*inner*2);
+     cuda_ops::DeviceBuffer<float> partial(std::size_t(capacity)*16*std::max(splits*2*inner,hidden));
++    if (capacity<=8) {
++        small_gate_up<<<dim3(inner/16,capacity,16),256,0,cuda_ops::forward_stream()>>>(jobs,count,weights,input,middle.get());
++    } else {
+     pack_expert_inputs<<<dim3(16*hidden/256,capacity),256,0,cuda_ops::forward_stream()>>>(jobs,count,input,packed.get());
+     tensor_core_projection<Projection::expert_gate_up><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
+         packed.get(),nullptr,partial.get(),gate_tiles,hidden/16,capacity,jobs,count,weights);
+     finish_experts<true><<<dim3(16*inner/256,capacity),256,0,cuda_ops::forward_stream()>>>(
+         jobs,count,weights,partial.get(),middle.get(),nullptr,capacity,splits);
++    }
+     tensor_core_projection<Projection::expert_down><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
+         middle.get(),nullptr,partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
+     finish_experts<false><<<dim3(16*hidden/256,capacity),256,0,cuda_ops::forward_stream()>>>(

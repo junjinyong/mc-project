@@ -1,0 +1,248 @@
+--- a/include/model.h
++++ b/include/model.h
+@@ -16,12 +16,13 @@
+     struct Request;
+     struct ReadyQueue;
+     struct PrefixHistory;
++    using Refill = std::function<std::vector<std::vector<int>>(std::size_t)>;
+     using Completion = std::function<void(std::size_t, Tensor&&, std::vector<int>&&)>;
+     void serve_queue(ReadyQueue& queue, int worker, std::size_t steps, std::size_t batch_limit) const;
+     void serve_remote(std::size_t steps) const;
+     Tensor forward_batch(const std::vector<Request*>& group, std::vector<int>& next) const;
+     void decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
+-                      PrefixHistory& history, const Completion& complete) const;
++                      PrefixHistory& history, const Completion& complete, const Refill& refill = {}) const;
+ 
+     ModelWeight embeddings_;
+     ModelWeight final_norm_weight_, final_norm_bias_;
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -16,7 +16,7 @@
+ #include <utility>
+ 
+ namespace {
+-enum MessageTag { prompt_tag, tokens_tag, logits_tag };
++enum MessageTag { prompt_tag, tokens_tag, logits_tag, credit_tag, refill_tag, late_tokens_tag, late_logits_tag };
+ 
+ // mpirun exposes the node's allocation to each process. Select the device before
+ // constructing resident weights. A per-rank CUDA mask exposes just device zero.
+@@ -49,22 +49,22 @@
+ }
+ 
+ // Each message contains consecutive length-prefixed prompts. An empty message stops the worker.
+-void send_prompts(int worker, const std::vector<std::vector<int>>& inputs) {
++void send_prompts(int worker, const std::vector<std::vector<int>>& inputs, int tag=prompt_tag) {
+     std::vector<int> packet;
+     for (const auto& prompt : inputs) {
+         packet.push_back(static_cast<int>(prompt.size()));
+         packet.insert(packet.end(), prompt.begin(), prompt.end());
+     }
+-    MPI_Send(packet.data(), static_cast<int>(packet.size()), MPI_INT, worker, prompt_tag, MPI_COMM_WORLD);
+-}
+-
+-std::vector<std::vector<int>> receive_prompts() {
++    MPI_Send(packet.data(), static_cast<int>(packet.size()), MPI_INT, worker, tag, MPI_COMM_WORLD);
++}
++
++std::vector<std::vector<int>> receive_prompts(int tag=prompt_tag) {
+     MPI_Status status;
+-    MPI_Probe(0, prompt_tag, MPI_COMM_WORLD, &status);
++    MPI_Probe(0, tag, MPI_COMM_WORLD, &status);
+     int count;
+     MPI_Get_count(&status, MPI_INT, &count);
+     std::vector<int> packet(count);
+-    MPI_Recv(packet.data(), count, MPI_INT, 0, prompt_tag, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
++    MPI_Recv(packet.data(), count, MPI_INT, 0, tag, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+     std::vector<std::vector<int>> inputs;
+     auto it = packet.cbegin();
+     while (it != packet.cend()) {
+@@ -83,7 +83,8 @@
+ }
+ 
+ // The first integer identifies the batch slot, including when EOS finishes a row early.
+-void receive_results(int worker, const std::vector<std::size_t>& ids, std::size_t steps) {
++void receive_results(int worker, const std::vector<std::size_t>& ids, std::size_t steps,
++                     int header_tag=tokens_tag, int output_tag=logits_tag) {
+     const auto count = ids.size();
+     std::vector<std::vector<int>> headers(count, std::vector<int>(steps + 1));
+     std::vector<Tensor> outputs;
+@@ -92,9 +93,9 @@
+     for (std::size_t i = 0; i < count; ++i) {
+         outputs.emplace_back(std::vector<std::size_t>{1, steps, mc26::VOCAB_SIZE});
+         MPI_Irecv(headers[i].data(), static_cast<int>(headers[i].size()), MPI_INT, worker,
+-                  tokens_tag, MPI_COMM_WORLD, &pending[2*i]);
++                  header_tag, MPI_COMM_WORLD, &pending[2*i]);
+         MPI_Irecv(outputs[i].data(), static_cast<int>(outputs[i].size()), MPI_FLOAT, worker,
+-                  logits_tag, MPI_COMM_WORLD, &pending[2*i+1]);
++                  output_tag, MPI_COMM_WORLD, &pending[2*i+1]);
+     }
+     // Messages with the same source and tag arrive in send order. A header
+     // carries the actual slot, including when an early EOS completed first.
+@@ -362,19 +363,29 @@
+         if (inputs.empty()) return;
+         // Keep each send buffer alive until its transfer completes. This lets
+         // later completions enter MPI while earlier logits are still in flight.
+-        std::vector<Tensor> logits(inputs.size());
+-        std::vector<std::vector<int>> headers(inputs.size());
+-        std::vector<MPI_Request> pending(2 * inputs.size());
++        const auto initial=inputs.size(), limit=batch_limit("MC_BATCH_SIZE",1);
++        const bool may_refill=initial<limit && steps>2;
++        const auto capacity=initial+(may_refill ? limit : 0);
++        std::vector<Tensor> logits(capacity);
++        std::vector<std::vector<int>> headers(capacity);
++        std::vector<MPI_Request> pending(2*capacity,MPI_REQUEST_NULL);
++        Refill refill;
++        if (may_refill) refill = [](std::size_t free) {
++            int credit=free;
++            MPI_Send(&credit,1,MPI_INT,0,credit_tag,MPI_COMM_WORLD);
++            return credit ? receive_prompts(refill_tag) : std::vector<std::vector<int>>{};
++        };
+         decode_batch(std::move(inputs), steps, history, [&](std::size_t slot, Tensor&& output, std::vector<int>&& tokens) {
+-            logits[slot] = std::move(output);
+-            auto& header = headers[slot];
+-            header = std::move(tokens);
+-            header.insert(header.begin(), static_cast<int>(slot));
+-            MPI_Isend(header.data(), static_cast<int>(header.size()), MPI_INT, 0, tokens_tag,
+-                      MPI_COMM_WORLD, &pending[2*slot]);
+-            MPI_Isend(logits[slot].data(), static_cast<int>(logits[slot].size()), MPI_FLOAT, 0,
+-                      logits_tag, MPI_COMM_WORLD, &pending[2*slot+1]);
+-        });
++            const bool late=slot>=initial;
++            logits[slot]=std::move(output);
++            auto& header=headers[slot];
++            header=std::move(tokens);
++            header.insert(header.begin(),static_cast<int>(late ? slot-initial : slot));
++            MPI_Isend(header.data(),static_cast<int>(header.size()),MPI_INT,0,
++                      late ? late_tokens_tag : tokens_tag,MPI_COMM_WORLD,&pending[2*slot]);
++            MPI_Isend(logits[slot].data(),static_cast<int>(logits[slot].size()),MPI_FLOAT,0,
++                      late ? late_logits_tag : logits_tag,MPI_COMM_WORLD,&pending[2*slot+1]);
++        },refill);
+         MPI_Waitall(static_cast<int>(pending.size()), pending.data(), MPI_STATUSES_IGNORE);
+     }
+ }
+@@ -391,10 +402,13 @@
+     std::map<std::pair<int, std::size_t>, std::deque<Prompt>> ready;
+     std::mutex mutex;
+ 
+-    bool take(std::size_t limit, std::vector<std::vector<int>>& inputs, std::vector<std::size_t>& ids) {
+-        std::lock_guard<std::mutex> lock(mutex);
++    bool take(std::size_t limit, std::vector<std::vector<int>>& inputs, std::vector<std::size_t>& ids, bool nonblocking=false) {
++        std::unique_lock<std::mutex> lock(mutex,std::defer_lock);
++        if (nonblocking) {
++            if (!lock.try_lock()) return false;
++        } else lock.lock();
+         const std::size_t pending = online_pending_requests();
+-        if (pending || ready.empty()) {
++        if (pending || (!nonblocking && ready.empty())) {
+             std::vector<std::vector<int>> arrivals;
+             std::vector<std::size_t> arriving_ids;
+             std::vector<int> priorities;
+@@ -421,13 +435,34 @@
+     std::vector<std::vector<int>> inputs;
+     std::vector<std::size_t> ids;
+     while (queue.take(limit, inputs, ids)) {
+-        if (worker == 0) {
+-            decode_batch(std::move(inputs), steps, history, [&](std::size_t slot, Tensor&& logits, std::vector<int>&& tokens) {
+-                submit_result(ids[slot], std::move(logits), std::move(tokens));
++        const bool may_refill=inputs.size()<limit && steps>2;
++        if (worker==0) {
++            Refill refill;
++            if (may_refill) refill=[&](std::size_t free) {
++                std::vector<std::vector<int>> incoming;
++                std::vector<std::size_t> late_ids;
++                if (free && queue.take(free,incoming,late_ids,true))
++                    ids.insert(ids.end(),late_ids.begin(),late_ids.end());
++                return incoming;
++            };
++            decode_batch(std::move(inputs),steps,history,[&](std::size_t slot,Tensor&& logits,std::vector<int>&& tokens) {
++                submit_result(ids[slot],std::move(logits),std::move(tokens));
++            },refill);
++        } else {
++            send_prompts(worker,inputs);
++            std::future<void> extra;
++            if (may_refill) extra=std::async(std::launch::async,[&] {
++                int credit=0;
++                MPI_Recv(&credit,1,MPI_INT,worker,credit_tag,MPI_COMM_WORLD,MPI_STATUS_IGNORE);
++                if (credit<=0) return;
++                std::vector<std::vector<int>> incoming;
++                std::vector<std::size_t> late_ids;
++                queue.take(credit,incoming,late_ids,true);
++                send_prompts(worker,incoming,refill_tag);
++                receive_results(worker,late_ids,steps,late_tokens_tag,late_logits_tag);
+             });
+-        } else {
+-            send_prompts(worker, inputs);
+-            receive_results(worker, ids, steps);
++            receive_results(worker,ids,steps);
++            if (extra.valid()) extra.get();
+         }
+     }
+     if (worker != 0) send_prompts(worker, {});
+@@ -452,20 +487,34 @@
+ }
+ 
+ void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
+-                                   PrefixHistory& history, const Completion& complete) const {
++                                   PrefixHistory& history, const Completion& complete, const Refill& refill) const {
+     const auto prefill_limit = batch_limit("MC_PREFILL_BATCH", 1);
+-    std::vector<Request> requests;
+-    requests.reserve(inputs.size());
+-    for (auto& input : inputs) {
+-        auto caches = make_request_caches(input.size(), steps, layers_.size());
+-        requests.push_back({requests.size(), std::move(input), std::move(caches),
++    std::deque<std::vector<Request>> waves;
++    std::vector<Request*> active;
++    std::size_t next_slot = 0;
++    auto add = [&](std::vector<std::vector<int>> incoming) {
++        if (incoming.empty()) return;
++        const bool initial = waves.empty();
++        auto& wave = waves.emplace_back();
++        wave.reserve(incoming.size());
++        std::size_t packed_rows = active.size();
++        for (auto& input : incoming) {
++            packed_rows += input.size();
++            auto caches = make_request_caches(input.size(), steps, layers_.size());
++            wave.push_back({next_slot++, std::move(input), std::move(caches),
+                             Tensor({1, steps, mc26::VOCAB_SIZE}), {}, {}});
+-    }
+-
+-    history.prepare(requests, prefill_limit, steps);
+-    std::vector<Request*> active;
+-    for (auto& request : requests) active.push_back(&request);
+-    for (std::size_t step = 0; !active.empty(); ++step) {
++        }
++        if (initial || packed_rows <= mc26::MAX_POSITION_EMBEDDINGS)
++            history.prepare(wave, initial ? prefill_limit : wave.size(), steps);
++        for (auto& request : wave) active.push_back(&request);
++    };
++    add(std::move(inputs));
++    bool contacted=false;
++    for (std::size_t step=0;!active.empty();++step) {
++        if (refill && step==2) {
++            contacted=true;
++            add(refill(batch_limit("MC_BATCH_SIZE",1)-active.size()));
++        }
+         const auto group_limit = step == 0 ? prefill_limit : active.size();
+         std::vector<Request*> continuing;
+         for (std::size_t first = 0; first < active.size();) {
+@@ -476,9 +525,9 @@
+             for (std::size_t r = 0; r < group.size(); ++r) {
+                 auto& req = *group[r];
+                 const int next = sampled[r];
+-                std::copy_n(&logits.at(r, 0), mc26::VOCAB_SIZE, &req.logits.at(0, step, 0));
++                std::copy_n(&logits.at(r, 0), mc26::VOCAB_SIZE, &req.logits.at(0, req.generated.size(), 0));
+                 req.generated.push_back(next);
+-                if (next == mc26::EOS_TOKEN_ID || step + 1 == steps) {
++                if (next == mc26::EOS_TOKEN_ID || req.generated.size() == steps) {
+                     complete(req.slot, std::move(req.logits), std::move(req.generated));
+                 } else {
+                     if (req.caches.empty()) req.input.push_back(next);
+@@ -490,5 +539,6 @@
+         }
+         active = std::move(continuing);
+     }
+-    history.remember(requests);
+-}
++    if (refill && !contacted) refill(0);
++    for (auto& wave : waves) history.remember(wave);
++}

@@ -57,6 +57,7 @@ void test_policy(const char* name) {
     exercise(history, {1,2,9,4}, 2);
     exercise(history, {1,2,3,4}, 3);
     exercise(history, {1,7,3,4}, 1);
+    exercise(history, {8,2,3,4}, 0);
     exercise(history, {1}, 0);
     exercise(history, Prompt(32,77), 0);
     exercise(history, Prompt(32,77), 31);
@@ -73,6 +74,16 @@ void test_policy(const char* name) {
     eviction.prepare(no_device,1,8);
     check(no_device.front().input == Prompt({10,2,3}) && no_device.front().original_prompt.empty(),
           "fallback must preserve complete input");
+    std::vector<Request> long_generation;
+    long_generation.push_back(request({10,2,3}));
+    eviction.prepare(long_generation, 1, mc26::MAX_DECODE_TOKENS + 1);
+    check(long_generation.front().caches.front().size() == 0, "unsupported generation used cached KV");
+    std::vector<Request> oversized;
+    while (oversized.size() * 32 <= mc26::MAX_POSITION_EMBEDDINGS)
+        oversized.push_back(request(Prompt(32,77)));
+    history.prepare(oversized, oversized.size(), 8);
+    for (const auto& r : oversized)
+        check(r.caches.front().size() == 0 && r.original_prompt.empty(), "oversized packed prefill used cache");
 }
 }
 
@@ -104,6 +115,9 @@ int main(int argc, char** argv) {
     MPI_Init(&argc,&argv);
     test_policy("fifo");
     test_policy("lru");
+#ifdef PREFIX_CLOCK_CHECK
+    test_policy("clock");
+#endif
     setenv("MC_BATCH_SIZE","2",1);
     setenv("MC_PREFILL_BATCH","2",1);
     Model model("/mc/project-data/model.bin");
@@ -118,7 +132,11 @@ int main(int argc, char** argv) {
         return std::move(received);
     };
     const auto control=run("off");
-    for (const char* policy : {"fifo","fifo","lru"}) {
+    std::vector<const char*> policies{"fifo","fifo","lru"};
+#ifdef PREFIX_CLOCK_CHECK
+    policies.push_back("clock");
+#endif
+    for (const char* policy : policies) {
         const auto result=run(policy);
         double worst=0;
         for (std::size_t r=0; r<result.size(); ++r) {

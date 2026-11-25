@@ -1,0 +1,4 @@
+run	traced_weighted_ms	decode_forwards	forwards_1_to_4	decode_rows	rows_1_to_4	all_weighted_decode_ms	weighted_1_to_4_ms	percent_of_traced_E2E	min_context	median_context	max_context	rows_context_le32
+1-42-trace-input	143.543	987	525	7168	896	71.685	5.780	4.03	7	23.0	39	6084
+2-73-trace-input	144.589	1029	588	7168	882	71.601	5.223	3.61	7	23.0	39	6084
+3-1352393831-trace-input	150.081	980	539	7168	798	72.415	5.064	3.37	7	23.0	39	6084

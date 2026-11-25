@@ -669,14 +669,27 @@ void apply_rope(Tensor& q, Tensor& k, std::size_t seq_len,
 namespace {
 namespace wmma = nvcuda::wmma;
 
+// Pack the eight FP16 elements consumed by one mma.sync lane into a uint4.
+// A and B use different orders for the four pairs in a 16-by-16 tile.
+template<bool activation>
+__device__ int mma_lane_offset(int row, int col) {
+    const int lane = (row % 8) * 4 + (col % 8) / 2;
+    const int row_half = (row % 16) / 8, col_half = (col % 16) / 8;
+    const int pair = activation ? 2*col_half + row_half : 2*row_half + col_half;
+    return lane*8 + pair*2 + col%2;
+}
+
+template<bool lane_packed>
 __global__ void pack_matrix_tiles(const float* weight, __half* packed, int n, int k, float scale) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n*k) return;
     const int row = i / k, col = i % k;
     const int tile = (row/16) * (k/16) + col/16;
-    packed[tile*256 + (row%16)*16 + col%16] = __float2half_rn(weight[i] * scale);
+    const int offset = lane_packed ? mma_lane_offset<false>(row,col) : (row%16)*16 + col%16;
+    packed[tile*256 + offset] = __float2half_rn(weight[i] * scale);
 }
 
+template<bool lane_packed>
 __global__ void pack_activation_tiles(const float* input, __half* packed, int m, int k) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int row = i / k, col = i % k;
@@ -684,9 +697,57 @@ __global__ void pack_activation_tiles(const float* input, __half* packed, int m,
     const float x = row < m ? input[i] : 0.0f;
     const __half hi = __float2half_rn(x);
     const int tile = (row/16) * (k/16) + col/16;
-    const int offset = tile*512 + (row%16)*16 + col%16;
+    const int in_tile = lane_packed ? mma_lane_offset<true>(row,col) : (row%16)*16 + col%16;
+    const int offset = tile*512 + in_tile;
     packed[offset] = hi;
     packed[offset+256] = __float2half_rn(x - __half2float(hi));
+}
+
+__device__ void mma_16x8(float* accum, const uint4& a, unsigned b0, unsigned b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(accum[0]), "+f"(accum[1]), "+f"(accum[2]), "+f"(accum[3])
+        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+}
+
+// Each warp reuses both activation fragments across two adjacent output tiles.
+__global__ void prefill_qo_projection(const uint4* input, const uint4* weight, float* partial,
+                                     int mt, int nt, int kt) {
+    const int tile_m = blockIdx.y, tile_n = blockIdx.x*8 + (threadIdx.x/32)*2;
+    const int lane = threadIdx.x % 32;
+    const int first = blockIdx.z * kt / gridDim.z, end = (blockIdx.z+1) * kt / gridDim.z;
+    float total[2][8]{};
+    for (int chunk = first; chunk < end; chunk += 8) {
+        float high[2][8]{}, low[2][8]{};
+        for (int k = chunk; k < min(chunk+8,end); ++k) {
+            const uint4* fragments = input + (tile_m*kt + k)*64 + lane;
+            const uint4 a = fragments[0], residual = fragments[32];
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const uint4 b = weight[((tile_n+n)*kt + k)*32 + lane];
+                mma_16x8(high[n], a, b.x, b.y);
+                mma_16x8(high[n]+4, a, b.z, b.w);
+                mma_16x8(low[n], residual, b.x, b.y);
+                mma_16x8(low[n]+4, residual, b.z, b.w);
+            }
+        }
+        #pragma unroll
+        for (int n = 0; n < 2; ++n) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) total[n][i] += high[n][i] + low[n][i];
+        }
+    }
+    #pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        float* tile = partial + ((blockIdx.z*mt + tile_m)*nt + tile_n+n)*256;
+        float* out = tile + (lane/4)*16 + (lane%4)*2;
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const float* values = total[n] + half*4;
+            *reinterpret_cast<float2*>(out+half*8) = make_float2(values[0],values[1]);
+            *reinterpret_cast<float2*>(out+half*8+128) = make_float2(values[2],values[3]);
+        }
+    }
 }
 
 enum class Projection { dense, expert_gate_up, expert_down };
@@ -747,8 +808,9 @@ __global__ void finish_projection(const float* partial, const float* bias, float
 }
 
 struct PackedMatrix::Storage {
-    Storage(std::size_t count) : weight(count) {}
+    Storage(std::size_t count, bool prefill_qo) : weight(count), lane_packed(prefill_qo ? count : 0) {}
     cuda_ops::DeviceBuffer<__half> weight;
+    cuda_ops::DeviceBuffer<__half> lane_packed;
     int n = 0, k = 0;
     float inverse_scale = 1.0f;
 };
@@ -762,9 +824,14 @@ PackedMatrix::PackedMatrix(TensorInput matrix) {
     int exponent = 0;
     std::frexp(maximum, &exponent);
     const float scale = std::ldexp(1.0f, std::clamp(14-exponent,-80,80));
-    auto storage = std::make_shared<Storage>(matrix.host.size());
+    constexpr int hidden = mc26::HIDDEN_SIZE, query = mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM;
+    const bool prefill_qo = ((n == query && k == hidden) || (n == hidden && k == query)) && n%128 == 0;
+    auto storage = std::make_shared<Storage>(matrix.host.size(), prefill_qo);
     storage->n = n; storage->k = k; storage->inverse_scale = 1.0f / scale;
-    pack_matrix_tiles<<<(matrix.host.size()+255)/256,256>>>(matrix.device_data, storage->weight.get(), n, k, scale);
+    const auto blocks = (matrix.host.size()+255)/256;
+    pack_matrix_tiles<false><<<blocks,256>>>(matrix.device_data, storage->weight.get(), n, k, scale);
+    if (prefill_qo)
+        pack_matrix_tiles<true><<<blocks,256>>>(matrix.device_data, storage->lane_packed.get(), n, k, scale);
     cuda_ops::check(cudaGetLastError(), "pack tensor core weights");
     storage_ = std::move(storage);
 }
@@ -773,11 +840,28 @@ bool PackedMatrix::project(const float* x, const float* bias, float* y, std::siz
     if (!storage_ || !rows) return false;
     const int n = storage_->n, k = storage_->k, mt = (rows+15)/16, nt = n/16, kt = k/16;
     const int blocks = mt*((nt+3)/4);
-    const int splits = std::min(std::max(1, kt/8), (512+blocks-1)/blocks);
+    const bool prefill_qo = storage_->lane_packed.get() && rows > 16;
+    int splits = std::min(std::max(1, kt/8), (512+blocks-1)/blocks);
+    if (prefill_qo) {
+        const int output_blocks = mt * (nt/8);
+        // Keep independent K ranges aligned to eight-tile accumulation groups.
+        splits = 1;
+        while (output_blocks*splits < 1024 && splits < kt/8) splits *= 2;
+    }
     cuda_ops::DeviceBuffer<__half> input(std::size_t(mt)*kt*512);
     cuda_ops::DeviceBuffer<float> partial(std::size_t(splits)*mt*nt*256);
-    pack_activation_tiles<<<(mt*16*k+255)/256,256,0,cuda_ops::forward_stream()>>>(x,input.get(),rows,k);
-    tensor_core_projection<Projection::dense><<<dim3((nt+3)/4,mt,splits),128,0,cuda_ops::forward_stream()>>>(input.get(),storage_->weight.get(),partial.get(),nt,kt,mt,nullptr,nullptr,nullptr);
+    const auto stream = cuda_ops::forward_stream();
+    const int input_blocks = (mt*16*k+255)/256;
+    if (prefill_qo) {
+        pack_activation_tiles<true><<<input_blocks,256,0,stream>>>(x,input.get(),rows,k);
+        prefill_qo_projection<<<dim3(nt/8,mt,splits),128,0,stream>>>(
+            reinterpret_cast<const uint4*>(input.get()), reinterpret_cast<const uint4*>(storage_->lane_packed.get()),
+            partial.get(),mt,nt,kt);
+    } else {
+        pack_activation_tiles<false><<<input_blocks,256,0,stream>>>(x,input.get(),rows,k);
+        tensor_core_projection<Projection::dense><<<dim3((nt+3)/4,mt,splits),128,0,stream>>>(
+            input.get(),storage_->weight.get(),partial.get(),nt,kt,mt,nullptr,nullptr,nullptr);
+    }
     finish_projection<<<(rows*n+255)/256,256,0,cuda_ops::forward_stream()>>>(partial.get(),bias,y,rows,n,mt,splits,storage_->inverse_scale);
     cuda_ops::check(cudaGetLastError(), "tensor core projection");
     return true;

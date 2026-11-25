@@ -1,0 +1,50 @@
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -228,18 +228,21 @@
+     struct Entry {
+         std::vector<int> prompt;
+         std::vector<KVCache> caches;
++        bool referenced = true;
+     };
+     static constexpr unsigned max_prompt = 32;
+     std::list<Entry> entries;
+     bool enabled;
+     bool lru;
++    bool clock;
+ 
+     PrefixHistory() {
+         const char* policy = std::getenv("MC_PREFIX_CACHE");
+         lru = policy && std::strcmp(policy, "lru") == 0;
+-        enabled = lru || (policy && std::strcmp(policy, "fifo") == 0);
++        clock = policy && std::strcmp(policy, "clock") == 0;
++        enabled = clock || lru || (policy && std::strcmp(policy, "fifo") == 0);
+         if (policy && !enabled && std::strcmp(policy, "off") != 0)
+-            throw std::invalid_argument("MC_PREFIX_CACHE must be off, fifo or lru");
++            throw std::invalid_argument("MC_PREFIX_CACHE must be off, fifo, lru or clock");
+     }
+ 
+     void restore(Request& request, std::vector<PrefixCopy>& copies) {
+@@ -260,6 +263,7 @@
+                               static_cast<unsigned>(longest)});
+         request.input.erase(request.input.begin(), request.input.begin() + longest);
+         if (lru) entries.splice(entries.end(), entries, source);
++        if (clock) source->referenced = true;
+     }
+ 
+     void prepare(std::vector<Request>& requests, std::size_t limit, std::size_t steps) {
+@@ -287,7 +291,14 @@
+     void remember(std::vector<Request>& requests) {
+         for (auto& request : requests) {
+             if (request.original_prompt.empty()) continue;
+-            if (entries.size() == 64) entries.pop_front();
++            if (entries.size() == 64) {
++                // The front is the clock hand. Give a referenced entry one more revolution.
++                while (clock && entries.front().referenced) {
++                    entries.front().referenced = false;
++                    entries.splice(entries.end(), entries, entries.begin());
++                }
++                entries.pop_front();
++            }
+             entries.push_back({std::move(request.original_prompt), std::move(request.caches)});
+         }
+     }

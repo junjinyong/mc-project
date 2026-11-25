@@ -1,0 +1,93 @@
+--- a/include/worker-trace.h
++++ b/include/worker-trace.h
+@@ -21,8 +21,8 @@
+ inline void setup() {
+     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+     MPI_Comm_size(MPI_COMM_WORLD, &size);
+-    buffers.resize(size);
+-    for (int i = 0; i < size; ++i)
++    buffers.resize(size+1);
++    for (int i = 0; i < int(buffers.size()); ++i)
+         if (rank == 0 || rank == i) buffers[i].reserve(8192);
+ }
+ inline void at(Tick time, const char* name, long a = 0, long b = 0, long c = 0) {
+@@ -55,7 +55,7 @@
+     const auto path = std::string(prefix) + "-" + std::to_string(rank) + ".tsv";
+     auto* out = std::fopen(path.c_str(), "w");
+     if (!out) throw std::runtime_error("cannot write " + path);
+-    for (int i = 0; i < size; ++i)
++    for (int i = 0; i < int(buffers.size()); ++i)
+         for (const auto& e : buffers[i])
+             std::fprintf(out, "%lld\t%d\t%d\t%s\t%ld\t%ld\t%ld\n",
+                          e.time, i, e.batch, e.name, e.a, e.b, e.c);
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -12,6 +12,8 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <future>
++#include <condition_variable>
++#include <thread>
+ #include <stdexcept>
+ #include <utility>
+ 
+@@ -310,21 +312,31 @@
+     std::map<std::pair<int, std::size_t>, std::deque<Prompt>> ready;
+     std::mutex mutex;
+ 
+-    bool take(std::size_t limit, std::vector<std::vector<int>>& inputs, std::vector<std::size_t>& ids) {
+-        std::lock_guard<std::mutex> lock(mutex);
+-        const std::size_t pending = online_pending_requests();
+-        trace::mark("poll", pending);
+-        if (pending || ready.empty()) {
++    std::condition_variable changed;
++    bool closed=false;
++    void collect() {
++        trace::worker=trace::size;
++        for (;;) {
+             std::vector<std::vector<int>> arrivals;
+-            std::vector<std::size_t> arriving_ids;
++            std::vector<std::size_t> ids;
+             std::vector<int> priorities;
+-            online_dequeue_requests(arrivals, arriving_ids, priorities, std::max(limit, pending));
+-            const auto sampled_at = trace::now();
+-            for (std::size_t i = 0; i < arrivals.size(); ++i)
+-                trace::at(sampled_at, "dequeue", arriving_ids[i], priorities[i], arrivals[i].size());
+-            for (std::size_t i = 0; i < arrivals.size(); ++i)
+-                ready[{-priorities[i], arrivals[i].size()}].push_back({std::move(arrivals[i]), arriving_ids[i]});
+-        }
++            const auto count=online_dequeue_requests(arrivals,ids,priorities,1024);
++            const auto now=trace::now();
++            {
++                std::lock_guard<std::mutex> lock(mutex);
++                if (!count) closed=true;
++                for (std::size_t i=0;i<count;++i) {
++                    trace::at(now,"dequeue",ids[i],priorities[i],arrivals[i].size());
++                    ready[{-priorities[i],arrivals[i].size()}].push_back({std::move(arrivals[i]),ids[i]});
++                }
++            }
++            changed.notify_all();
++            if (!count) return;
++        }
++    }
++    bool take(std::size_t limit,std::vector<std::vector<int>>& inputs,std::vector<std::size_t>& ids) {
++        std::unique_lock<std::mutex> lock(mutex);
++        changed.wait(lock,[&]{return closed || !ready.empty();});
+         inputs.clear();
+         ids.clear();
+         while (!ready.empty() && ids.size() < limit) {
+@@ -372,12 +384,14 @@
+     if (rank != 0) return serve_remote(max_new_tokens);
+ 
+     ReadyQueue queue;
++    std::thread ingress([&]{queue.collect();});
+     std::vector<std::future<void>> dispatchers;
+     for (int peer = 1; peer < size; ++peer)
+         dispatchers.emplace_back(std::async(std::launch::async, &PhiTinyMoEModel::serve_queue,
+                                             this, std::ref(queue), peer, max_new_tokens, limit));
+     serve_queue(queue, 0, max_new_tokens, limit);
+     for (auto& dispatcher : dispatchers) dispatcher.get();
++    ingress.join();
+ }
+ 
+ void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
