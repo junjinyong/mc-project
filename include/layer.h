@@ -33,8 +33,13 @@ public:
 private:
     Tensor gate_;
     std::vector<PhiMLP> experts_;
-    void route(const Tensor& logits, std::vector<std::pair<int, float>>& routes) const;
 };
+
+namespace layer_ops {
+std::vector<int> route_experts(const Tensor& logits);
+Tensor combine_experts(const Tensor& packed, const std::vector<std::size_t>& slots);
+void attention_context(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out);
+}
 
 class PhiAttention {
 public:

@@ -39,6 +39,6 @@ Stage changes from the repository root with `git add .` and use one concise line
 
 ## Handoff
 
-**2026-11-25.** The starter built successfully. The default seed-42 single-request run and a 16-thread retry both hit the Slurm two-minute limit during inference. Validation and full E2E remain unknown. In a separate 45.756-second inference window, the CPU matrix-product loop took 65.2%. The first optimization candidate is GPU matrix multiplication. Reproduce the original run in a course-approved longer allocation to obtain a validated baseline. [Run records, commands and profile](docs/cpu-baseline.md)
+**2026-11-25.** One-GPU FP32 operators passed 17 comparison groups and course validation. Grading E2E was 21,874.777 ms for seed 42 (0/1 mismatches) and 29,933.123 ms for seed 17 (0/2). A separate seed-42 trace transferred 101.809 GB to the GPU. Keep this version as the correctness reference and test GPU-resident weights next. The historical CPU run timed out before producing an E2E result. [CUDA checks, profile and reproduction](docs/cuda-correctness.md) · [CPU profile](docs/cpu-baseline.md)
 
 Maintain this file as the entry point for a new agent. Refresh the handoff after a verified result or decision. Distinguish measurements from hypotheses, remove superseded details, and date historical findings worth keeping. When notes grow, move detailed evidence into English Markdown under `docs/` and link it here. Periodically consolidate those notes and check the links.

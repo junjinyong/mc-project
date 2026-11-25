@@ -2,6 +2,7 @@
 #include "config.h"
 #include "online_env.h"
 #include <mpi.h>
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -19,12 +20,8 @@ void PhiTinyMoEModel::forward(const std::vector<int>& input_ids, Tensor& logits)
     if (input_ids.empty()) throw std::invalid_argument("empty input");
     const std::size_t s = input_ids.size();
     if (s > mc26::MAX_POSITION_EMBEDDINGS) throw std::invalid_argument("sequence is too long");
-    Tensor hidden({s, mc26::HIDDEN_SIZE});
-    for (std::size_t si = 0; si < s; ++si) {
-        const int token = input_ids[si];
-        if (token < 0 || static_cast<std::size_t>(token) >= mc26::VOCAB_SIZE) throw std::invalid_argument("token out of vocabulary");
-        for (std::size_t h = 0; h < mc26::HIDDEN_SIZE; ++h) hidden.at(si, h) = embeddings_.at(static_cast<std::size_t>(token), h);
-    }
+    const std::vector<std::size_t> rows(input_ids.begin(), input_ids.end());
+    Tensor hidden = tensor_ops::gather_rows(embeddings_, rows);
     for (const auto& layer : layers_) { Tensor next; layer.forward(hidden, next); hidden = std::move(next); }
     Tensor normed(hidden.shape());
     tensor_ops::layer_norm(hidden, final_norm_weight_, final_norm_bias_, mc26::NORM_EPS, normed);
@@ -75,19 +72,9 @@ void PhiTinyMoEModel::decode_batch(
             Tensor one_logits;
             forward(prefix, one_logits);
 
-            int next_token = 0;
-            float best_logit = one_logits.at(0, 0);
-            for (std::size_t v = 1; v < mc26::VOCAB_SIZE; ++v) {
-                const float value = one_logits.at(0, v);
-                if (value > best_logit) {
-                    best_logit = value;
-                    next_token = static_cast<int>(v);
-                }
-            }
-
-            for (std::size_t v = 0; v < mc26::VOCAB_SIZE; ++v) {
-                logits.at(b, step, v) = one_logits.at(0, v);
-            }
+            const int next_token = tensor_ops::argmax(one_logits);
+            std::copy_n(one_logits.data(), mc26::VOCAB_SIZE,
+                        &logits.at(b, step, 0));
             generated_ids[b].push_back(next_token);
 
             if (next_token == mc26::EOS_TOKEN_ID) break;

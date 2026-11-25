@@ -4,6 +4,41 @@
 #include <string>
 #include <vector>
 
+#ifdef __CUDACC__
+#include <cuda_runtime.h>
+#include <stdexcept>
+
+namespace cuda_ops {
+inline void check(cudaError_t status, const char* operation) {
+    if (status != cudaSuccess)
+        throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
+}
+
+bool available();
+
+template<class T>
+class DeviceBuffer {
+public:
+    explicit DeviceBuffer(std::size_t count) : count_(count) {
+        if (count_) check(cudaMalloc(&ptr_, count_ * sizeof(T)), "cudaMalloc");
+    }
+    DeviceBuffer(const DeviceBuffer&) = delete;
+    DeviceBuffer& operator=(const DeviceBuffer&) = delete;
+    ~DeviceBuffer() { if (ptr_) cudaFree(ptr_); }
+    T* get() const { return ptr_; }
+    void upload(const T* host) const {
+        if (count_) check(cudaMemcpy(ptr_, host, count_ * sizeof(T), cudaMemcpyHostToDevice), "upload");
+    }
+    void download(T* host) const {
+        if (count_) check(cudaMemcpy(host, ptr_, count_ * sizeof(T), cudaMemcpyDeviceToHost), "download");
+    }
+private:
+    T* ptr_ = nullptr;
+    std::size_t count_;
+};
+}
+#endif
+
 class Tensor {
 public:
     Tensor() = default;
@@ -39,6 +74,8 @@ private:
 };
 
 namespace tensor_ops {
+Tensor gather_rows(const Tensor& table, const std::vector<std::size_t>& ids);
+int argmax(const Tensor& logits);
 void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c);
 void add_inplace(Tensor& a, const Tensor& b);
 void add_bias_inplace(Tensor& a, const Tensor& bias);

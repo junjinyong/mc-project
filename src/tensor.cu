@@ -1,10 +1,25 @@
 #include "tensor.h"
 #include "config.h"
 #include <algorithm>
+#include <math_constants.h>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+
+bool cuda_ops::available() {
+    static const bool present = [] {
+        int count = 0;
+        const auto status = cudaGetDeviceCount(&count);
+        if (status == cudaErrorNoDevice || status == cudaErrorInsufficientDriver) {
+            cudaGetLastError();
+            return false;
+        }
+        check(status, "cudaGetDeviceCount");
+        return count > 0;
+    }();
+    return present;
+}
 
 Tensor::Tensor(std::vector<std::size_t> shape) : shape_(std::move(shape)) {
     std::size_t n = 1;
@@ -50,13 +65,191 @@ void Tensor::fill(float value) { std::fill(data_.begin(), data_.end(), value); }
 
 namespace tensor_ops {
 
+namespace {
+constexpr unsigned tile = 16;
+
+constexpr unsigned threads = 256;
+enum class Pointwise { add, bias, mul, silu };
+
+template<Pointwise op>
+__global__ void pointwise_kernel(const float* a, const float* b, float* out,
+                                 std::size_t count, std::size_t width) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    if constexpr (op == Pointwise::add) out[i] = a[i] + b[i];
+    if constexpr (op == Pointwise::bias) out[i] = a[i] + b[i % width];
+    if constexpr (op == Pointwise::mul) out[i] = a[i] * b[i];
+    if constexpr (op == Pointwise::silu)
+        out[i] = a[i] / (1.0f + static_cast<float>(exp(-static_cast<double>(a[i]))));
+}
+
+template<Pointwise op>
+void pointwise(const Tensor& a, const Tensor* b, Tensor& out) {
+    if (!a.size()) return;
+    cuda_ops::DeviceBuffer<float> da(a.size()), db(b ? b->size() : 0), dc(out.size());
+    da.upload(a.data());
+    if (b) db.upload(b->data());
+    pointwise_kernel<op><<<(a.size() + threads - 1) / threads, threads>>>(
+        da.get(), db.get(), dc.get(), a.size(), b ? b->size() : 0);
+    cuda_ops::check(cudaGetLastError(), "pointwise_kernel");
+    dc.download(out.data());
+}
+
+__global__ void layer_norm_kernel(const float* x, const float* weight, const float* bias,
+                                  std::size_t h, float eps, float* y) {
+    __shared__ float mean, inv;
+    const std::size_t base = static_cast<std::size_t>(blockIdx.x) * h;
+    if (threadIdx.x == 0) {
+        float sum = 0.0f;
+        for (std::size_t j = 0; j < h; ++j) sum += x[base + j];
+        mean = sum / static_cast<float>(h);
+        float var = 0.0f;
+        for (std::size_t j = 0; j < h; ++j) {
+            const float d = x[base + j] - mean;
+            var += d * d;
+        }
+        inv = 1.0f / sqrtf(var / static_cast<float>(h) + eps);
+    }
+    __syncthreads();
+    for (std::size_t j = threadIdx.x; j < h; j += blockDim.x)
+        y[base + j] = (x[base + j] - mean) * inv * weight[j] + bias[j];
+}
+
+__global__ void rope_kernel(float* q, float* k, std::size_t pairs, std::size_t q_heads,
+                            std::size_t kv_heads, std::size_t head_dim, float theta,
+                            std::size_t q_stride, std::size_t k_stride) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= pairs) return;
+    const std::size_t half = head_dim / 2, j = i % half, heads = q_heads + kv_heads;
+    const std::size_t head = (i / half) % heads, pos = (i / half) / heads;
+    float* pair = head < q_heads ? q + pos * q_stride + head * head_dim + j
+                                 : k + pos * k_stride + (head - q_heads) * head_dim + j;
+    const float angle = static_cast<float>(pos) * powf(theta, -2.0f * float(j) / float(head_dim));
+    const float c = cosf(angle), s = sinf(angle), x0 = pair[0], x1 = pair[half];
+    pair[0] = x0 * c - x1 * s;
+    pair[half] = x1 * c + x0 * s;
+}
+
+
+__global__ void matmul_transposed_kernel(const float* a, const float* b, float* c,
+                                         std::size_t m, std::size_t n, std::size_t k) {
+    __shared__ float left[tile][tile];
+    __shared__ float right[tile][tile + 1];
+    const unsigned x = threadIdx.x, y = threadIdx.y;
+    const std::size_t row = static_cast<std::size_t>(blockIdx.y) * tile + y;
+    const std::size_t col = static_cast<std::size_t>(blockIdx.x) * tile + x;
+    const std::size_t weight_row = static_cast<std::size_t>(blockIdx.x) * tile + y;
+    float sum = 0.0f;
+    for (std::size_t base = 0; base < k; base += tile) {
+        const std::size_t p = base + x;
+        left[y][x] = row < m && p < k ? a[row * k + p] : 0.0f;
+        right[y][x] = weight_row < n && p < k ? b[weight_row * k + p] : 0.0f;
+        __syncthreads();
+        #pragma unroll
+        for (unsigned j = 0; j < tile; ++j) sum += left[y][j] * right[x][j];
+        __syncthreads();
+    }
+    if (row < m && col < n) c[row * n + col] = sum;
+}
+}
+
+namespace {
+__global__ void gather_kernel(const float* table, const std::size_t* ids, float* out,
+                              std::size_t count, std::size_t width) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < count) out[i] = table[ids[i / width] * width + i % width];
+}
+
+__global__ void argmax_kernel(const float* logits, int n, int* output) {
+    __shared__ float best_values[threads];
+    __shared__ int best_ids[threads];
+    const unsigned lane = threadIdx.x;
+    float best = -CUDART_INF_F;
+    int id = n;
+    for (unsigned i = lane; i < static_cast<unsigned>(n); i += blockDim.x) {
+        if (logits[i] > best || (logits[i] == best && i < static_cast<unsigned>(id))) {
+            best = logits[i];
+            id = static_cast<int>(i);
+        }
+    }
+    best_values[lane] = best;
+    best_ids[lane] = id;
+    __syncthreads();
+    for (unsigned stride = blockDim.x/2; stride; stride /= 2) {
+        if (lane < stride) {
+            const auto peer = lane + stride;
+            if (best_values[peer] > best_values[lane] ||
+                (best_values[peer] == best_values[lane] && best_ids[peer] < best_ids[lane])) {
+                best_ids[lane] = best_ids[peer];
+                best_values[lane] = best_values[peer];
+            }
+        }
+        __syncthreads();
+    }
+    if (!lane) *output = isnan(logits[0]) ? 0 : best_ids[0];
+}
+}
+
+Tensor gather_rows(const Tensor& table, const std::vector<std::size_t>& ids) {
+    if (table.ndim() != 2 || std::any_of(ids.begin(), ids.end(),
+            [&](auto row) { return row >= table.size(0); }))
+        throw std::invalid_argument("gather row index");
+    const auto width = table.size(1);
+    Tensor out({ids.size(), width});
+    if (!out.size()) return out;
+    if (cuda_ops::available()) {
+        cuda_ops::DeviceBuffer<float> values(table.size()), result(out.size());
+        cuda_ops::DeviceBuffer<std::size_t> indices(ids.size());
+        values.upload(table.data());
+        indices.upload(ids.data());
+        gather_kernel<<<(out.size()+threads-1)/threads,threads>>>(values.get(), indices.get(),
+            result.get(), out.size(), width);
+        cuda_ops::check(cudaGetLastError(), "gather_kernel");
+        result.download(out.data());
+    } else {
+        for (std::size_t i = 0; i < ids.size(); ++i)
+            std::copy_n(table.data() + ids[i]*width, width, out.data() + i*width);
+    }
+    return out;
+}
+
+int argmax(const Tensor& logits) {
+    if (!logits.size() || logits.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw std::invalid_argument("argmax length");
+    if (cuda_ops::available()) {
+        cuda_ops::DeviceBuffer<float> input(logits.size());
+        cuda_ops::DeviceBuffer<int> out(1);
+        input.upload(logits.data());
+        argmax_kernel<<<1,threads>>>(input.get(), static_cast<int>(logits.size()), out.get());
+        cuda_ops::check(cudaGetLastError(), "argmax_kernel");
+        int token;
+        out.download(&token);
+        return token;
+    }
+    return static_cast<int>(std::max_element(logits.data(), logits.data() + logits.size()) - logits.data());
+}
+
 static inline float accurate_exp(float x) {
     return static_cast<float>(std::exp(static_cast<double>(x)));
 }
 
 void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c) {
     const std::size_t m = a.size(0), k = a.size(1), n = b.size(0);
-    if (b.size(1) != k || c.size(0) != m || c.size(1) != n) throw std::invalid_argument("matmul_transposed shape");
+    if (a.ndim() != 2 || b.ndim() != 2 || c.ndim() != 2 ||
+        b.size(1) != k || c.size(0) != m || c.size(1) != n)
+        throw std::invalid_argument("matmul_transposed shape");
+    if (!m || !n) return;
+    if (cuda_ops::available() && m <= 65535UL * tile) {
+        if (&c == &a || &c == &b) c.zero();  // Match the starter's in-place behavior.
+        cuda_ops::DeviceBuffer<float> da(a.size()), db(b.size()), dc(c.size());
+        da.upload(a.data());
+        db.upload(b.data());
+        const dim3 grid((n + tile - 1) / tile, (m + tile - 1) / tile);
+        matmul_transposed_kernel<<<grid, dim3(tile, tile)>>>(da.get(), db.get(), dc.get(), m, n, k);
+        cuda_ops::check(cudaGetLastError(), "matmul_transposed_kernel");
+        dc.download(c.data());
+        return;
+    }
     c.zero();
 #pragma omp parallel for
     for (long long i = 0; i < static_cast<long long>(m); ++i) {
@@ -70,6 +263,7 @@ void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c) {
 
 void add_inplace(Tensor& a, const Tensor& b) {
     if (a.size() != b.size()) throw std::invalid_argument("add shape");
+    if (cuda_ops::available()) return pointwise<Pointwise::add>(a, &b, a);
 #pragma omp parallel for
     for (long long i = 0; i < static_cast<long long>(a.size()); ++i) a[i] += b[i];
 }
@@ -77,25 +271,40 @@ void add_inplace(Tensor& a, const Tensor& b) {
 void add_bias_inplace(Tensor& a, const Tensor& bias) {
     if (bias.ndim() != 1 || a.size(a.ndim() - 1) != bias.size(0)) throw std::invalid_argument("bias shape");
     const std::size_t h = bias.size(0);
+    if (cuda_ops::available()) return pointwise<Pointwise::bias>(a, &bias, a);
 #pragma omp parallel for
     for (long long i = 0; i < static_cast<long long>(a.size()); ++i) a[i] += bias[i % h];
 }
 
 void mul(const Tensor& a, const Tensor& b, Tensor& c) {
     if (a.size() != b.size() || c.size() != a.size()) throw std::invalid_argument("mul shape");
+    if (cuda_ops::available()) return pointwise<Pointwise::mul>(a, &b, c);
 #pragma omp parallel for
     for (long long i = 0; i < static_cast<long long>(a.size()); ++i) c[i] = a[i] * b[i];
 }
 
 void silu(const Tensor& x, Tensor& y) {
     if (x.size() != y.size()) throw std::invalid_argument("silu shape");
+    if (cuda_ops::available()) return pointwise<Pointwise::silu>(x, nullptr, y);
 #pragma omp parallel for
     for (long long i = 0; i < static_cast<long long>(x.size()); ++i) y[i] = x[i] / (1.0f + accurate_exp(-x[i]));
 }
 
 void layer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias, float eps, Tensor& y) {
-    const std::size_t h = x.size(x.ndim() - 1), rows = x.size() / h;
+    const std::size_t h = x.size(x.ndim() - 1);
     if (weight.size() != h || bias.size() != h || y.size() != x.size()) throw std::invalid_argument("layer norm shape");
+    if (!x.size()) return;
+    const std::size_t rows = x.size() / h;
+    if (cuda_ops::available()) {
+        cuda_ops::DeviceBuffer<float> dx(x.size()), dw(h), db(h), dy(y.size());
+        dx.upload(x.data());
+        dw.upload(weight.data());
+        db.upload(bias.data());
+        layer_norm_kernel<<<rows, threads>>>(dx.get(), dw.get(), db.get(), h, eps, dy.get());
+        cuda_ops::check(cudaGetLastError(), "layer_norm_kernel");
+        dy.download(y.data());
+        return;
+    }
 #pragma omp parallel for
     for (long long r = 0; r < static_cast<long long>(rows); ++r) {
         const std::size_t base = static_cast<std::size_t>(r) * h;
@@ -112,6 +321,23 @@ void layer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias, float
 void apply_rope(Tensor& q, Tensor& k, std::size_t seq_len,
                 std::size_t q_heads, std::size_t kv_heads, std::size_t head_dim, float theta) {
     const std::size_t half = head_dim / 2;
+    if (!seq_len || !half) return;
+    if (cuda_ops::available() && &q != &k) {
+        if (q.ndim() != 2 || k.ndim() != 2 || q.size(0) < seq_len || k.size(0) < seq_len ||
+            q.size(1) < q_heads * head_dim || k.size(1) < kv_heads * head_dim)
+            throw std::invalid_argument("rope shape");
+        const std::size_t pairs = seq_len * (q_heads + kv_heads) * half;
+        if (!pairs) return;
+        cuda_ops::DeviceBuffer<float> dq(q.size()), dk(k.size());
+        dq.upload(q.data());
+        dk.upload(k.data());
+        rope_kernel<<<(pairs + threads - 1) / threads, threads>>>(dq.get(), dk.get(), pairs,
+            q_heads, kv_heads, head_dim, theta, q.size(1), k.size(1));
+        cuda_ops::check(cudaGetLastError(), "rope_kernel");
+        dq.download(q.data());
+        dk.download(k.data());
+        return;
+    }
     for (std::size_t s = 0; s < seq_len; ++s) {
         for (std::size_t h = 0; h < q_heads; ++h) for (std::size_t j = 0; j < half; ++j) {
             const float inv = std::pow(theta, -2.0f * static_cast<float>(j) / static_cast<float>(head_dim));
