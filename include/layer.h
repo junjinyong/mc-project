@@ -23,6 +23,7 @@ public:
     PhiMLP(const ModelLoader& loader, const std::string& prefix);
     void forward(const Tensor& x, Tensor& y) const;
 private:
+    friend class PhiMoE;
     ModelWeight w1_, w2_, w3_;
 };
 
@@ -31,6 +32,8 @@ public:
     PhiMoE(const ModelLoader& loader, std::size_t layer_idx);
     void forward(const Tensor& x, Tensor& y) const;
 private:
+    struct DeviceWeights;
+    std::shared_ptr<const DeviceWeights> device_weights_;
     ModelWeight gate_;
     std::vector<PhiMLP> experts_;
 };

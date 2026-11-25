@@ -231,18 +231,138 @@ Tensor layer_ops::combine_experts(const Tensor& packed, const std::vector<std::s
     return out;
 }
 
+namespace {
+constexpr int routed_rows = 4;
+struct RoutedTile {
+    int expert, count, slot[routed_rows];
+};
+struct ExpertMatrices { const float *gate, *up, *down; };
+struct ExpertTable { ExpertMatrices expert[mc26::NUM_EXPERTS]; };
+
+// Each slot identifies one of the two expert choices for a token. Both passes
+// use the same tile list, so the combine kernel can read the slots directly.
+template<bool gate_up>
+__global__ void grouped_expert_projection(const RoutedTile* tiles, ExpertTable weights,
+                                          const float* input, float* output) {
+    constexpr int k = gate_up ? mc26::HIDDEN_SIZE : mc26::EXPERT_INTERMEDIATE_SIZE;
+    constexpr int n = gate_up ? mc26::EXPERT_INTERMEDIATE_SIZE : mc26::HIDDEN_SIZE;
+    constexpr int channels = 16, depth = 64;
+    __shared__ float left[routed_rows][depth];
+    __shared__ float right[channels][depth + 1];
+    __shared__ float up_values[gate_up ? channels : 1][depth + 1];
+    const RoutedTile tile = tiles[blockIdx.y];
+    const ExpertMatrices matrices = weights.expert[tile.expert];
+    const float* w = gate_up ? matrices.gate : matrices.down;
+    const int channel = blockIdx.x * channels;
+    const int tid = threadIdx.x;
+    const int col = tid % channels, row = tid / channels;
+    float sum = 0.0f, expanded = 0.0f;
+    for (int base = 0; base < k; base += depth) {
+        for (int i = tid; i < channels * depth; i += blockDim.x) {
+            const int c = i / depth, j = i % depth;
+            right[c][j] = w[(channel + c) * k + base + j];
+            if constexpr (gate_up) up_values[c][j] = matrices.up[(channel + c) * k + base + j];
+        }
+        for (int i = tid; i < tile.count * depth; i += blockDim.x) {
+            const int r = i / depth, j = i % depth;
+            const int slot = tile.slot[r];
+            left[r][j] = input[(gate_up ? slot / 2 : slot) * k + base + j];
+        }
+        __syncthreads();
+        if (row < tile.count) {
+            #pragma unroll
+            for (int j = 0; j < depth; ++j) {
+                sum += left[row][j] * right[col][j];
+                if constexpr (gate_up) expanded += left[row][j] * up_values[col][j];
+            }
+        }
+        __syncthreads();
+    }
+    if (row < tile.count) {
+        if constexpr (gate_up)
+            sum = (sum / (1.0f + static_cast<float>(exp(-double(sum))))) * expanded;
+        output[tile.slot[row] * n + channel + col] = sum;
+    }
+}
+
+__global__ void combine_slots(const float* slots, float* output, int width, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        const int first = (i / width) * (2 * width) + i % width;
+        output[i] = 0.5f * slots[first] + 0.5f * slots[first + width];
+    }
+}
+}
+
+struct PhiMoE::DeviceWeights {
+    ExpertTable table;
+    int device;
+    void forward(const Tensor& x, const Tensor& logits, Tensor& y) const {
+        const auto rows = x.size(0);
+        std::array<int, mc26::NUM_EXPERTS> current;
+        current.fill(-1);
+        std::vector<RoutedTile> tiles;
+        for (std::size_t row = 0; row < rows; ++row) {
+            int selected[2];
+            select_two(logits.data() + row * mc26::NUM_EXPERTS, selected);
+            for (int j = 0; j < 2; ++j) {
+                int& t = current[selected[j]];
+                if (t < 0 || tiles[t].count == routed_rows) {
+                    t = static_cast<int>(tiles.size());
+                    tiles.push_back({selected[j], 0, {}});
+                }
+                auto& tile = tiles[t];
+                tile.slot[tile.count++] = static_cast<int>(2 * row + j);
+            }
+        }
+        cuda_ops::DeviceBuffer<RoutedTile> jobs(tiles.size());
+        cuda_ops::DeviceBuffer<float> input(x.size()), gated(2 * rows * mc26::EXPERT_INTERMEDIATE_SIZE),
+                                      slots(2 * x.size());
+        jobs.upload(tiles.data());
+        input.upload(x.data());
+        constexpr int block = 128;
+        grouped_expert_projection<true><<<dim3(mc26::EXPERT_INTERMEDIATE_SIZE / 16, tiles.size()), block>>>(
+            jobs.get(), table, input.get(), gated.get());
+        grouped_expert_projection<false><<<dim3(mc26::HIDDEN_SIZE / 16, tiles.size()), block>>>(
+            jobs.get(), table, gated.get(), slots.get());
+        combine_slots<<<(x.size()+255)/256,256>>>(slots.get(), input.get(), mc26::HIDDEN_SIZE, x.size());
+        cuda_ops::check(cudaGetLastError(), "grouped experts");
+        y = Tensor(x.shape());
+        input.download(y.data());
+    }
+};
+
 PhiMoE::PhiMoE(const ModelLoader& loader, std::size_t layer_idx) {
     const std::string base = "model.layers." + std::to_string(layer_idx) + ".block_sparse_moe";
     gate_ = loader.load_weight(base + ".gate.weight");
     experts_.reserve(mc26::NUM_EXPERTS);
     for (std::size_t e = 0; e < mc26::NUM_EXPERTS; ++e)
         experts_.emplace_back(loader, base + ".experts." + std::to_string(e));
+    if (cuda_ops::available()) {
+        auto device = std::make_shared<DeviceWeights>();
+        cuda_ops::check(cudaGetDevice(&device->device), "expert table device");
+        for (std::size_t e = 0; e < experts_.size(); ++e) {
+            const auto& expert = experts_[e];
+            device->table.expert[e] = {TensorInput(expert.w1_).device_data,
+                                       TensorInput(expert.w3_).device_data,
+                                       TensorInput(expert.w2_).device_data};
+        }
+        device_weights_ = std::move(device);
+    }
 }
 
 void PhiMoE::forward(const Tensor& x, Tensor& y) const {
     const std::size_t rows = x.size(0), width = x.size(1);
     Tensor logits({rows, mc26::NUM_EXPERTS});
     tensor_ops::matmul_transposed(x, gate_, logits);
+    if (device_weights_ && rows && rows <= mc26::MAX_POSITION_EMBEDDINGS && width == mc26::HIDDEN_SIZE) {
+        int device;
+        cuda_ops::check(cudaGetDevice(&device), "current expert device");
+        if (device == device_weights_->device) {
+            device_weights_->forward(x, logits, y);
+            return;
+        }
+    }
     const auto selected = layer_ops::route_experts(logits);
 
     // Each expert owns a contiguous range [offsets[e], offsets[e + 1]).
