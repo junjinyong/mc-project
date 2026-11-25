@@ -261,18 +261,25 @@ static void run(const std::string& op, Comparison& verify) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 3 || (std::string(argv[1]) != "record" && std::string(argv[1]) != "compare")) return 2;
+    if (argc != 3) return 2;
+    const std::string mode = argv[1];
+    if (mode != "record" && mode != "compare" && mode != "compare-cpu") return 2;
     try {
-        const bool record = std::string(argv[1]) == "record";
-        if (!record) {
+        const bool record = mode == "record";
+        if (mode == "compare") {
             int count = 0;
             if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1)
                 throw std::runtime_error("GPU required");
         }
+        if (mode == "compare-cpu") {
+            int count = 0;
+            if (cudaGetDeviceCount(&count) == cudaSuccess && count > 0)
+                throw std::runtime_error("hide GPUs for the CPU fallback check");
+        }
         const std::string op = argv[2];
         Comparison verify(record, "obj/validation/" + op + ".bin");
         run(op, verify);
-        verify.finish(op);
+        verify.finish(mode == "compare-cpu" ? op + " (CPU fallback)" : op);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

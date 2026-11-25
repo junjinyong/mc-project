@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <math_constants.h>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -439,23 +438,22 @@ void apply_rope(Tensor& q, Tensor& k, std::size_t seq_len,
         dk.download(k.data());
         return;
     }
-    for (std::size_t s = 0; s < seq_len; ++s) {
-        for (std::size_t h = 0; h < q_heads; ++h) for (std::size_t j = 0; j < half; ++j) {
-            const float inv = std::pow(theta, -2.0f * static_cast<float>(j) / static_cast<float>(head_dim));
-            const float angle = static_cast<float>(position_offset + s) * inv;
-            const float c = std::cos(angle), sn = std::sin(angle);
-            const float x0 = q.at(s, h * head_dim + j), x1 = q.at(s, h * head_dim + j + half);
-            q.at(s, h * head_dim + j) = x0 * c - x1 * sn;
-            q.at(s, h * head_dim + j + half) = x1 * c + x0 * sn;
+    const auto rotate_heads = [&](Tensor& states, std::size_t row, std::size_t heads) {
+        for (std::size_t head = 0; head < heads; ++head) {
+            for (std::size_t j = 0; j < half; ++j) {
+                const float frequency = std::pow(theta, -2.0f * static_cast<float>(j) / static_cast<float>(head_dim));
+                const float angle = static_cast<float>(position_offset + row) * frequency;
+                const float cosine = std::cos(angle), sine = std::sin(angle);
+                const auto col = head * head_dim + j;
+                const float first = states.at(row, col), second = states.at(row, col + half);
+                states.at(row, col) = first * cosine - second * sine;
+                states.at(row, col + half) = second * cosine + first * sine;
+            }
         }
-        for (std::size_t h = 0; h < kv_heads; ++h) for (std::size_t j = 0; j < half; ++j) {
-            const float inv = std::pow(theta, -2.0f * static_cast<float>(j) / static_cast<float>(head_dim));
-            const float angle = static_cast<float>(position_offset + s) * inv;
-            const float c = std::cos(angle), sn = std::sin(angle);
-            const float x0 = k.at(s, h * head_dim + j), x1 = k.at(s, h * head_dim + j + half);
-            k.at(s, h * head_dim + j) = x0 * c - x1 * sn;
-            k.at(s, h * head_dim + j + half) = x1 * c + x0 * sn;
-        }
+    };
+    for (std::size_t row = 0; row < seq_len; ++row) {
+        rotate_heads(q, row, q_heads);
+        rotate_heads(k, row, kv_heads);
     }
 }
 }

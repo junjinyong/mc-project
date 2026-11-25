@@ -4,7 +4,7 @@ The November 25 correctness checkpoint (`9738f82`) ran matrix products, bias and
 
 ## Reproduce the operator checks
 
-From the repository root, use one Slurm allocation for the suite. Pass individual names after the script path to repeat a particular check, for example `matmul` or `route`.
+Run in a checkout of `9738f82` for the historical 17-group suite. For the current suite, use the [current validation commands](incremental-decode.md#reproduction). Pass an operator name such as `matmul` to run just that check.
 
 ```bash
 srun -p mc -N 1 -n 1 --cpus-per-task=4 --gres=gpu:1 bash docs/validation/check-kernels.sh
@@ -14,7 +14,7 @@ The [script](validation/check-kernels.sh) builds the CPU oracle from starter rev
 
 ## Results on November 25, 2026
 
-The final suite passed all 17 groups, comparing 113 output tensors and 5,112,291 values.
+The checkpoint passed all 17 groups, comparing 113 output tensors and 5,112,291 values.
 
 | Check | Evidence |
 | --- | --- |
@@ -38,7 +38,7 @@ All runs below used one node, one RTX 3090, one MPI rank and no warm-up. Use `./
 | All GPU operators above | 42 | 1 | 0 | 21,874.777 ms |
 | All GPU operators above | 17 | 2 | 0 | 29,933.123 ms |
 
-The seed-42 validator reported a maximum absolute logit error of `9.53674e-5` and mean absolute error of `1.27494e-5` for both completed versions. The output binaries for the two completed seed-42 runs had identical SHA-256 hashes. For the two-request run, reproduce with `./run.sh -n 2 -v --seed 17`. Maximum absolute logit error was `9.91821e-5`. Each latency is a single observation. The [original CPU run](cpu-baseline.md) timed out, so its full-request speedup is unknown.
+The two completed seed-42 runs produced byte-identical output. Both had maximum absolute logit error `9.53674e-5` and mean error `1.27494e-5`. Seed 17 used `./run.sh -n 2 -v --seed 17` and had maximum error `9.91821e-5`. Each latency is one observation. The [CPU starter](cpu-baseline.md) timed out before reporting E2E.
 
 ## Transfer profile
 

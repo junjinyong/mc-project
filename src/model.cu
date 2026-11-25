@@ -6,20 +6,36 @@
 #include <stdexcept>
 #include <utility>
 
-PhiTinyMoEModel::PhiTinyMoEModel(const std::string& model_file)
-    : loader_(model_file) {
+namespace {
+std::vector<KVCache> make_request_caches(std::size_t prompt_length, std::size_t max_new_tokens,
+                                         std::size_t layer_count) {
+    if (!prompt_length || prompt_length > mc26::MAX_POSITION_EMBEDDINGS)
+        throw std::invalid_argument("invalid prompt length");
+    std::vector<KVCache> caches;
+    if (!cuda_ops::available()) return caches;
+
+    // The prompt produces the first token. Only subsequent steps append a KV row.
+    const auto additional = std::min(max_new_tokens - 1, mc26::MAX_POSITION_EMBEDDINGS - prompt_length);
+    caches.reserve(layer_count);
+    for (std::size_t i = 0; i < layer_count; ++i) caches.emplace_back(prompt_length + additional);
+    return caches;
+}
+}
+
+PhiTinyMoEModel::PhiTinyMoEModel(const std::string& model_file) {
+    const ModelLoader loader(model_file);
     // Only rank 0 currently executes inference. Give it the single model replica.
     int initialized = 0, rank = 0;
     MPI_Initialized(&initialized);
     if (initialized) MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     if (rank != 0) return;
 
-    embeddings_ = loader_.load_weight("model.embed_tokens.weight");
-    final_norm_weight_ = loader_.load_weight("model.norm.weight");
-    final_norm_bias_ = loader_.load_weight("model.norm.bias");
-    lm_head_ = Linear(loader_, "lm_head.weight", "lm_head.bias");
+    embeddings_ = loader.load_weight("model.embed_tokens.weight");
+    final_norm_weight_ = loader.load_weight("model.norm.weight");
+    final_norm_bias_ = loader.load_weight("model.norm.bias");
+    lm_head_ = Linear(loader, "lm_head.weight", "lm_head.bias");
     layers_.reserve(mc26::NUM_LAYERS);
-    for (std::size_t i = 0; i < mc26::NUM_LAYERS; ++i) layers_.emplace_back(loader_, i);
+    for (std::size_t i = 0; i < mc26::NUM_LAYERS; ++i) layers_.emplace_back(loader, i);
 }
 
 void PhiTinyMoEModel::forward(const std::vector<int>& input_ids, std::vector<KVCache>& caches,
@@ -37,7 +53,7 @@ void PhiTinyMoEModel::forward(const std::vector<int>& input_ids, std::vector<KVC
     Tensor normed(hidden.shape());
     tensor_ops::layer_norm(hidden, final_norm_weight_, final_norm_bias_, mc26::NORM_EPS, normed);
     Tensor last({1, mc26::HIDDEN_SIZE});
-    for (std::size_t h = 0; h < mc26::HIDDEN_SIZE; ++h) last.at(0, h) = normed.at(s - 1, h);
+    std::copy_n(&normed.at(s - 1, 0), mc26::HIDDEN_SIZE, last.data());
     lm_head_.forward(last, logits);
     logits.reshape({1, mc26::VOCAB_SIZE});
 }
@@ -45,7 +61,7 @@ void PhiTinyMoEModel::forward(const std::vector<int>& input_ids, std::vector<KVC
 void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
     int mpi_rank = 0;
     MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
-    // Only rank 0 owns the online queue. Add MPI worker/distribution code here.
+    // Only rank 0 serves the online queue.
     if (mpi_rank != 0) return;
 
     if (max_new_tokens == 0) {
@@ -57,7 +73,6 @@ void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
     std::vector<int> priorities;
 
     while (online_dequeue_requests(input_ids, request_ids, priorities, 1)) {
-
         Tensor logits;
         std::vector<std::vector<int>> generated_ids;
         decode_batch(input_ids, max_new_tokens, logits, generated_ids);
@@ -77,15 +92,7 @@ void PhiTinyMoEModel::decode_batch(
 
     for (std::size_t b = 0; b < batch; ++b) {
         std::vector<int> tokens = input_ids[b];
-        if (tokens.empty() || tokens.size() > mc26::MAX_POSITION_EMBEDDINGS)
-            throw std::invalid_argument("invalid prompt length");
-        std::vector<KVCache> caches;
-        if (cuda_ops::available()) {
-            const auto capacity = tokens.size() + std::min(max_new_tokens - 1,
-                mc26::MAX_POSITION_EMBEDDINGS - tokens.size());
-            caches.reserve(layers_.size());
-            for (std::size_t i = 0; i < layers_.size(); ++i) caches.emplace_back(capacity);
-        }
+        auto caches = make_request_caches(tokens.size(), max_new_tokens, layers_.size());
         generated_ids[b].reserve(max_new_tokens);
 
         for (std::size_t step = 0; step < max_new_tokens; ++step) {

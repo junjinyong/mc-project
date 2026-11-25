@@ -1,10 +1,10 @@
 # GPU-resident FP32 weights
 
-On November 25, 2026, we tested whether repeated parameter uploads explained the 21.9 s single-request latency at the [CUDA correctness checkpoint](cuda-correctness.md). The model file contains 1,957 FP32 parameter tensors totaling 15,020,881,152 bytes (13.99 GiB), which fit on one 24 GiB RTX 3090. Rank 0 now uploads each parameter once during model construction and passes its device pointer to the existing kernels. This includes all 16 experts in every layer, the embedding, the output head, biases and normalization parameters. Prefill and decode still run inside the online evaluator. [Weight storage](../src/tensor.cu) · [Model initialization](../src/model.cu)
+At `26b794e`, rank 0 uploaded all 1,957 FP32 parameters once during model construction. They occupy 15,020,881,152 bytes (13.99 GiB), including all experts, embeddings, the output head and biases. Prefill and decode ran inside the evaluator. The comparison used the [prior CUDA checkpoint](cuda-correctness.md). [Weight storage](../src/tensor.cu)
 
 ## Matched validation runs
 
-Each cell records one unprofiled run with one node, one GPU, one MPI rank, FP32 and warm-up off. Grading E2E is the priority-weighted mean from scheduled arrival to submission. The evaluator reports model loading separately.
+Each version ran once per seed on one node, GPU and MPI rank in FP32, with warm-up off. Both versions had zero mismatches, so grading E2E equaled the priority-weighted mean from scheduled arrival to submission. The evaluator reports model loading separately.
 
 | Seed | Requests | Grading E2E before | Grading E2E after | Speedup | Mismatches after | Model load before → after |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -13,7 +13,7 @@ Each cell records one unprofiled run with one node, one GPU, one MPI rank, FP32 
 
 All 17 operator and composed-layer checks passed against the CPU oracle. Both course runs passed validation, with maximum absolute logit differences of `9.53674e-5` and `9.91821e-5` respectively. Each output binary matched its counterpart from `9738f82` byte for byte.
 
-To reproduce from the repository root, use the allocated build and validation script followed by the launcher with its single-GPU defaults.
+To reproduce the November 25 measurements, run the following in a checkout of `26b794e` with the single-GPU launcher defaults.
 
 ```bash
 srun -p mc -N 1 -n 1 --cpus-per-task=4 --gres=gpu:1 bash docs/validation/check-kernels.sh
@@ -32,4 +32,4 @@ A separate Nsight Systems capture for seed 42 passed validation. On one GPU, the
 | GPU kernel execution | 20,518 launches, 1.348 s | 20,518 launches, 1.377 s |
 | Host calls to `cudaMalloc` and `cudaFree` | 58,636 each | 45,746 each |
 
-Repeated parameter staging was a major cause of the original latency. The change removed 99.865 GB of online uploads for one request. The remaining 46,258 synchronous memory copies included intermediate tensors, per-operator indices and outputs. The host spent 2.070 s inside `cudaMemcpy` in this trace, including waits for queued GPU work. Host API durations overlap GPU activity. The [subsequent experiments](incremental-decode.md) retained expert MLP intermediates on the GPU and measured the effects of incremental decode and a single-row matrix–vector kernel.
+Resident weights removed 99.865 GB of online uploads from the seed-42 request. The remaining 46,258 synchronous copies included activations, indices and outputs. The host spent 2.070 s in `cudaMemcpy`, including waits for GPU work. The [next checkpoint](incremental-decode.md) measured the cost of these transfers and repeated prefix computation.

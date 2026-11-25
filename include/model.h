@@ -19,7 +19,6 @@ private:
                       Tensor& logits,
                       std::vector<std::vector<int>>& generated_ids) const;
 
-    ModelLoader loader_;
     ModelWeight embeddings_;
     ModelWeight final_norm_weight_, final_norm_bias_;
     Linear lm_head_;

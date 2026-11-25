@@ -1,19 +1,17 @@
 # Starter CPU baseline · November 25, 2026
 
-Source revision `e5fab2f`, stock Makefile, one MPI rank, one compute node and one RTX 3090 allocation. The starter executes its tensor operations on the CPU. Every run used one request, seed 42, validation enabled and warm-up disabled.
+Historical measurements used the CPU starter at `e5fab2f` with one MPI rank, one node, one allocated RTX 3090, seed 42, one request, validation on and warm-up off.
 
 ## Reproduction
 
-Run from the repository on the login node. The first command builds on a compute node. The launcher obtains its own Slurm allocation.
+For reproduction use a checkout of `6b7cda2`, which adds the profiling tool and has the same starter sources, Makefile and launcher as `e5fab2f`. From the login node run
 
 ```bash
 srun --partition=mc --nodes=1 --ntasks=1 --gres=gpu:1 make
 NODES=1 GPUS_PER_NODE=1 RANKS_PER_NODE=1 ./run.sh -n 1 -v --seed 42
 ```
 
-The build succeeded. Default run 99285 on b5 finished initialization and entered prefill/decode. Slurm revoked the allocation at its two-minute limit before the evaluator printed validation or weighted E2E. The limit includes model loading and cannot be used as the request latency.
-
-A second unprofiled run on b7 (99289) used the same executable and command with `OMP_NUM_THREADS=16 OMP_WAIT_POLICY=PASSIVE OMP_DISPLAY_ENV=TRUE`. The runtime confirmed 16 threads. It also timed out during inference with exit code 205 from the launcher. Neither run produced a validation verdict, a mismatch count or a completed E2E measurement. Obtaining those values for the default run requires a course-approved allocation long enough for the evaluator to finish.
+Both unprofiled jobs timed out during inference at the two-minute partition limit. Job 99285 used the defaults. Job 99289 used `OMP_NUM_THREADS=16 OMP_WAIT_POLICY=PASSIVE OMP_DISPLAY_ENV=TRUE` and confirmed 16 threads. Neither produced validation or E2E metrics.
 
 ## CPU profile
 
@@ -40,6 +38,4 @@ salloc -p mc -N 1 --ntasks-per-node=1 --exclusive --gres=gpu:1 \
 nm -n -C main | rg 'omp_fn'
 ```
 
-## First optimization to test
-
-Test a custom FP32 CUDA implementation of `matmul_transposed` with reusable weights kept on the GPU. The CPU matrix-product loop accounts for the largest measured share. The source shows attention projections and expert MLPs call this operator repeatedly. Whether kernel speed outweighs transfer and launch costs is an open question. Compare validated, unprofiled grading E2E on the same request before claiming a speedup. [CPU matrix product](../src/tensor.cu) · [Callers](../src/layer.cu)
+The matrix-product loop dominated the measured CPU window. Subsequent experiments measured [CUDA operators](cuda-correctness.md) and [GPU-resident weights](weight-residency.md).

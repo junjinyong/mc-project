@@ -3,11 +3,43 @@
 #include <array>
 #include <numeric>
 #include <cmath>
-#include <limits>
-#include <sstream>
 #include <stdexcept>
 
 namespace {
+constexpr std::size_t query_width = mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM;
+constexpr std::size_t kv_width = mc26::NUM_KV_HEADS * mc26::HEAD_DIM;
+
+void check_attention_shape(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& out) {
+    if (q.ndim() != 2 || q.size(1) != query_width ||
+        k.ndim() != 2 || k.size(0) != q.size(0) || k.size(1) != kv_width ||
+        v.shape() != k.shape() || out.shape() != q.shape())
+        throw std::invalid_argument("attention shape");
+}
+
+void cpu_attention_head(const float* query, const float* keys, const float* values,
+                        std::size_t count, float* scores, float* output) {
+    constexpr auto dim = mc26::HEAD_DIM;
+    const float scale = std::sqrt(static_cast<float>(dim));
+    for (std::size_t i = 0; i < count; ++i) {
+        const float* key = keys + i * kv_width;
+        scores[i] = std::inner_product(query, query + dim, key, 0.0f) / scale;
+    }
+
+    const float maximum = *std::max_element(scores, scores + count);
+    float denominator = 0.0f;
+    for (std::size_t i = 0; i < count; ++i) {
+        scores[i] = static_cast<float>(std::exp(static_cast<double>(scores[i] - maximum)));
+        denominator += scores[i];
+    }
+
+    std::fill_n(output, dim, 0.0f);
+    for (std::size_t i = 0; i < count; ++i) {
+        const float weight = scores[i] / denominator;
+        const float* value = values + i * kv_width;
+        for (std::size_t d = 0; d < dim; ++d) output[d] += weight * value[d];
+    }
+}
+
 __global__ void attention_kernel(const float* q, const float* k, const float* v,
                                  float* out, unsigned position_offset) {
     extern __shared__ float scores[];
@@ -58,7 +90,7 @@ void gpu_attention(const Tensor& q, const float* keys, const float* values,
 
 struct KVCache::Storage {
     explicit Storage(std::size_t capacity)
-        : kv(2 * capacity * mc26::NUM_KV_HEADS * mc26::HEAD_DIM) {}
+        : kv(2 * capacity * kv_width) {}
     cuda_ops::DeviceBuffer<float> kv;
 };
 
@@ -71,25 +103,18 @@ KVCache::~KVCache() = default;
 KVCache::KVCache(KVCache&&) noexcept = default;
 
 void KVCache::attend(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out) {
-    constexpr auto width = mc26::NUM_KV_HEADS * mc26::HEAD_DIM;
-    const std::size_t rows = q.size(0);
-    if (q.ndim() != 2 || q.size(1) != mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM ||
-        k.ndim() != 2 || k.size(0) != rows || k.size(1) != width ||
-        v.shape() != k.shape() || out.shape() != q.shape() || rows > capacity_ - length_)
-        throw std::invalid_argument("KV cache append shape or length");
+    check_attention_shape(q, k, v, out);
+    const auto rows = q.size(0);
+    if (rows > capacity_ - length_) throw std::invalid_argument("KV cache capacity exceeded");
     if (!rows) return;
     float* keys = storage_->kv.get();
-    float* values = keys + capacity_ * width;
-    cuda_ops::check(cudaMemcpy(keys + length_ * width, k.data(), k.size() * sizeof(float),
+    float* values = keys + capacity_ * kv_width;
+    cuda_ops::check(cudaMemcpy(keys + length_ * kv_width, k.data(), k.size() * sizeof(float),
                                cudaMemcpyHostToDevice), "append cached keys");
-    cuda_ops::check(cudaMemcpy(values + length_ * width, v.data(), v.size() * sizeof(float),
+    cuda_ops::check(cudaMemcpy(values + length_ * kv_width, v.data(), v.size() * sizeof(float),
                                cudaMemcpyHostToDevice), "append cached values");
     gpu_attention(q, keys, values, length_, out);
     length_ += rows;
-}
-
-static inline float accurate_exp(float x) {
-    return static_cast<float>(std::exp(static_cast<double>(x)));
 }
 
 Linear::Linear(const ModelLoader& loader, const std::string& weight, const std::string& bias)
@@ -218,41 +243,53 @@ void PhiMoE::forward(const Tensor& x, Tensor& y) const {
     const std::size_t rows = x.size(0), width = x.size(1);
     Tensor logits({rows, mc26::NUM_EXPERTS});
     tensor_ops::matmul_transposed(x, gate_, logits);
-    const auto experts = layer_ops::route_experts(logits);
+    const auto selected = layer_ops::route_experts(logits);
 
-    // Group the two assignments of each token into contiguous batches for each expert.
+    // Each expert owns a contiguous range [offsets[e], offsets[e + 1]).
     std::array<std::size_t, mc26::NUM_EXPERTS + 1> offsets{};
-    for (const int e : experts) ++offsets[e + 1];
+    for (int expert : selected) ++offsets[expert + 1];
     std::partial_sum(offsets.begin(), offsets.end(), offsets.begin());
-    auto next = offsets;
-    std::vector<std::size_t> tokens(experts.size()), slots(experts.size());
-    for (std::size_t i = 0; i < experts.size(); ++i) {
-        slots[i] = next[experts[i]]++;
-        tokens[slots[i]] = i / 2;
+
+    auto next_row = offsets;
+    std::vector<std::size_t> token_at_row(selected.size()), row_for_choice(selected.size());
+    for (std::size_t choice = 0; choice < selected.size(); ++choice) {
+        const auto row = next_row[selected[choice]]++;
+        token_at_row[row] = choice / mc26::TOP_K;
+        row_for_choice[choice] = row;
     }
 
-    const Tensor packed = tensor_ops::gather_rows(x, tokens);
+    const Tensor packed = tensor_ops::gather_rows(x, token_at_row);
     Tensor outputs(packed.shape());
     for (std::size_t e = 0; e < experts_.size(); ++e) {
-        const auto count = offsets[e+1] - offsets[e];
+        const auto count = offsets[e + 1] - offsets[e];
         if (!count) continue;
+        const auto start = offsets[e] * width;
         Tensor input({count, width}), output;
-        std::copy_n(packed.data() + offsets[e]*width, input.size(), input.data());
+        std::copy_n(packed.data() + start, input.size(), input.data());
         experts_[e].forward(input, output);
-        std::copy_n(output.data(), output.size(), outputs.data() + offsets[e]*width);
+        std::copy_n(output.data(), output.size(), outputs.data() + start);
     }
-    y = layer_ops::combine_experts(outputs, slots);
+    y = layer_ops::combine_experts(outputs, row_for_choice);
 }
 
-PhiAttention::PhiAttention(const ModelLoader& loader, std::size_t layer_idx)
-    : q_proj_(loader, "model.layers." + std::to_string(layer_idx) + ".self_attn.q_proj.weight", "model.layers." + std::to_string(layer_idx) + ".self_attn.q_proj.bias"),
-      k_proj_(loader, "model.layers." + std::to_string(layer_idx) + ".self_attn.k_proj.weight", "model.layers." + std::to_string(layer_idx) + ".self_attn.k_proj.bias"),
-      v_proj_(loader, "model.layers." + std::to_string(layer_idx) + ".self_attn.v_proj.weight", "model.layers." + std::to_string(layer_idx) + ".self_attn.v_proj.bias"),
-      o_proj_(loader, "model.layers." + std::to_string(layer_idx) + ".self_attn.o_proj.weight", "model.layers." + std::to_string(layer_idx) + ".self_attn.o_proj.bias") {}
+PhiAttention::PhiAttention(const ModelLoader& loader, std::size_t layer_idx) {
+    const auto prefix = "model.layers." + std::to_string(layer_idx) + ".self_attn.";
+    const auto projection = [&](const char* name) {
+        const auto base = prefix + name;
+        return Linear(loader, base + ".weight", base + ".bias");
+    };
+    q_proj_ = projection("q_proj");
+    k_proj_ = projection("k_proj");
+    v_proj_ = projection("v_proj");
+    o_proj_ = projection("o_proj");
+}
 
 void PhiAttention::forward(const Tensor& x, Tensor& y, KVCache* cache) const {
     const std::size_t s = x.size(0);
-    Tensor q, k, v; q_proj_.forward(x, q); k_proj_.forward(x, k); v_proj_.forward(x, v);
+    Tensor q, k, v;
+    q_proj_.forward(x, q);
+    k_proj_.forward(x, k);
+    v_proj_.forward(x, v);
     tensor_ops::apply_rope(q, k, s, mc26::NUM_ATTENTION_HEADS, mc26::NUM_KV_HEADS,
                            mc26::HEAD_DIM, mc26::ROPE_THETA, cache ? cache->size() : 0);
     Tensor out({s, mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM});
@@ -262,11 +299,8 @@ void PhiAttention::forward(const Tensor& x, Tensor& y, KVCache* cache) const {
 }
 
 void layer_ops::attention_context(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out) {
-    const std::size_t s = q.size(0);
-    if (q.ndim() != 2 || q.size(1) != mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM ||
-        k.ndim() != 2 || k.size(0) != s || k.size(1) != mc26::NUM_KV_HEADS * mc26::HEAD_DIM ||
-        v.shape() != k.shape() || out.shape() != q.shape())
-        throw std::invalid_argument("attention_context shape");
+    check_attention_shape(q, k, v, out);
+    const auto s = q.size(0);
     if (!s) return;
     if (cuda_ops::available()) {
         cuda_ops::DeviceBuffer<float> dk(k.size()), dv(v.size());
@@ -275,30 +309,16 @@ void layer_ops::attention_context(const Tensor& q, const Tensor& k, const Tensor
         gpu_attention(q, dk.get(), dv.get(), 0, out);
         return;
     }
-    const std::size_t group = mc26::NUM_ATTENTION_HEADS / mc26::NUM_KV_HEADS;
-    for (std::size_t qi = 0; qi < s; ++qi) for (std::size_t qh = 0; qh < mc26::NUM_ATTENTION_HEADS; ++qh) {
-        const std::size_t kh = qh / group;
-        float maxv = -std::numeric_limits<float>::infinity();
-        for (std::size_t ki = 0; ki <= qi; ++ki) {
-            if (qi - ki >= mc26::SLIDING_WINDOW) continue;
-            float score = 0.0f;
-            for (std::size_t d = 0; d < mc26::HEAD_DIM; ++d) score += q.at(qi, qh * mc26::HEAD_DIM + d) * k.at(ki, kh * mc26::HEAD_DIM + d);
-            maxv = std::max(maxv, score / std::sqrt(static_cast<float>(mc26::HEAD_DIM)));
-        }
-        float denom = 0.0f;
-        for (std::size_t ki = 0; ki <= qi; ++ki) if (qi - ki < mc26::SLIDING_WINDOW) {
-            float score = 0.0f;
-            for (std::size_t d = 0; d < mc26::HEAD_DIM; ++d) score += q.at(qi, qh * mc26::HEAD_DIM + d) * k.at(ki, kh * mc26::HEAD_DIM + d);
-            denom += accurate_exp(score / std::sqrt(static_cast<float>(mc26::HEAD_DIM)) - maxv);
-        }
-        for (std::size_t d = 0; d < mc26::HEAD_DIM; ++d) {
-            float value = 0.0f;
-            for (std::size_t ki = 0; ki <= qi; ++ki) if (qi - ki < mc26::SLIDING_WINDOW) {
-                float score = 0.0f;
-                for (std::size_t z = 0; z < mc26::HEAD_DIM; ++z) score += q.at(qi, qh * mc26::HEAD_DIM + z) * k.at(ki, kh * mc26::HEAD_DIM + z);
-                value += accurate_exp(score / std::sqrt(static_cast<float>(mc26::HEAD_DIM)) - maxv) / denom * v.at(ki, kh * mc26::HEAD_DIM + d);
-            }
-            out.at(qi, qh * mc26::HEAD_DIM + d) = value;
+    constexpr auto queries_per_kv_head = mc26::NUM_ATTENTION_HEADS / mc26::NUM_KV_HEADS;
+    std::vector<float> scores(std::min(s, mc26::SLIDING_WINDOW));
+    for (std::size_t pos = 0; pos < s; ++pos) {
+        const auto count = std::min(pos + 1, mc26::SLIDING_WINDOW);
+        const auto first = pos + 1 - count;
+        for (std::size_t head = 0; head < mc26::NUM_ATTENTION_HEADS; ++head) {
+            const auto query_col = head * mc26::HEAD_DIM;
+            const auto kv_col = (head / queries_per_kv_head) * mc26::HEAD_DIM;
+            cpu_attention_head(&q.at(pos, query_col), &k.at(first, kv_col), &v.at(first, kv_col),
+                               count, scores.data(), &out.at(pos, query_col));
         }
     }
 }

@@ -26,4 +26,9 @@ make -j4
 for op in "$@"; do
     "$work/cpu-check" record "$op"
     "$work/gpu-check" compare "$op"
+    case "$op" in
+        rope|attention|decoder)
+            CUDA_VISIBLE_DEVICES="" "$work/gpu-check" compare-cpu "$op"
+            ;;
+    esac
 done
