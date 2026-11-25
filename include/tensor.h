@@ -18,20 +18,50 @@ inline void check(cudaError_t status, const char* operation) {
 bool available();
 bool reuse_device_allocations();
 
+// A packed forward uses one stream and nested, short-lived buffers. Reuse
+// their storage in stream order; overflow allocations use the device pool.
+class ScratchFrame {
+public:
+    ScratchFrame(unsigned char* base, std::size_t bytes, cudaStream_t stream);
+    ~ScratchFrame();
+    ScratchFrame(const ScratchFrame&) = delete;
+    ScratchFrame& operator=(const ScratchFrame&) = delete;
+    void* acquire(std::size_t bytes);
+    void release(void* ptr, std::size_t bytes);
+    static thread_local ScratchFrame* current;
+    cudaStream_t stream;
+private:
+    ScratchFrame* previous_;
+    unsigned char* base_;
+    std::size_t capacity_, top_ = 0;
+};
+
+inline cudaStream_t forward_stream() {
+    return ScratchFrame::current ? ScratchFrame::current->stream : nullptr;
+}
+
 template<class T>
 class DeviceBuffer {
 public:
     explicit DeviceBuffer(std::size_t count) : count_(count) {
         if (!count_) return;
+        if (ScratchFrame::current) {
+            ptr_ = static_cast<T*>(ScratchFrame::current->acquire(count_ * sizeof(T)));
+            if (ptr_) {
+                frame_ = ScratchFrame::current;
+                return;
+            }
+        }
         pooled_ = reuse_device_allocations();
-        if (pooled_) check(cudaMallocAsync(&ptr_, count_ * sizeof(T), nullptr), "cudaMallocAsync");
+        if (pooled_) check(cudaMallocAsync(&ptr_, count_ * sizeof(T), forward_stream()), "cudaMallocAsync");
         else check(cudaMalloc(&ptr_, count_ * sizeof(T)), "cudaMalloc");
     }
     DeviceBuffer(const DeviceBuffer&) = delete;
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
     ~DeviceBuffer() {
         if (!ptr_) return;
-        if (pooled_) cudaFreeAsync(ptr_, nullptr);
+        if (frame_) frame_->release(ptr_, count_ * sizeof(T));
+        else if (pooled_) cudaFreeAsync(ptr_, forward_stream());
         else cudaFree(ptr_);
     }
     T* get() const { return ptr_; }
@@ -45,6 +75,7 @@ private:
     T* ptr_ = nullptr;
     std::size_t count_;
     bool pooled_ = false;
+    ScratchFrame* frame_ = nullptr;
 };
 }
 #endif
@@ -135,6 +166,8 @@ void project_experts(const ExpertTile* jobs, const int* count, int capacity,
                      const PackedExperts* weights, const float* input, float* slots);
 void project_device(const float* input, TensorInput weight, const float* bias, float* output, std::size_t rows);
 void norm_device(const float* input, TensorInput weight, TensorInput bias, float* output, std::size_t rows);
+void residual_norm_device(float* hidden, const float* update, TensorInput weight, TensorInput bias,
+                          float* normalized, std::size_t rows);
 void add_device(float* residual, const float* update, std::size_t count);
 void gather_device(const float* source, std::size_t source_rows, std::size_t width,
                    const std::vector<std::size_t>& ids, float* output);

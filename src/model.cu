@@ -1,6 +1,7 @@
 #include "model.h"
 #include "config.h"
 #include "online_env.h"
+#include <array>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -133,6 +134,67 @@ PhiTinyMoEModel::PhiTinyMoEModel(const std::string& model_file) {
     for (std::size_t i = 0; i < mc26::NUM_LAYERS; ++i) layers_.emplace_back(loader, i);
 }
 
+namespace {
+// The graph contains decoder kernels only. A timed forward supplies fresh
+// hidden states and KV metadata, including the current cache positions.
+class DecodeGraphs {
+    static constexpr std::size_t max_rows = 32;
+    static constexpr std::size_t scratch_bytes = 64ul << 20;
+    struct Storage {
+        cuda_ops::DeviceBuffer<float> hidden{max_rows*mc26::HIDDEN_SIZE};
+        cuda_ops::DeviceBuffer<CacheRow> metadata{max_rows*mc26::NUM_LAYERS};
+        cuda_ops::DeviceBuffer<unsigned char> scratch{scratch_bytes};
+        cudaStream_t stream{};
+        Storage() { cuda_ops::check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking),"graph capture stream"); }
+        ~Storage() { cudaStreamDestroy(stream); }
+    };
+    std::unique_ptr<Storage> storage_;
+    std::array<cudaGraphExec_t,max_rows+1> plans_{};
+    std::size_t limit_;
+public:
+    static thread_local DecodeGraphs* current;
+    explicit DecodeGraphs(std::size_t limit) : limit_(limit) { current = this; }
+    ~DecodeGraphs() {
+        current = nullptr;
+        for (auto plan : plans_) if (plan) cudaGraphExecDestroy(plan);
+    }
+
+    bool run(const std::vector<PhiDecoderLayer>& layers, float* hidden, const CacheRow* metadata,
+             std::size_t rows, std::size_t longest) {
+        if (!rows || rows>max_rows || longest>64 || layers.size()!=mc26::NUM_LAYERS) return false;
+        if (rows!=limit_ && rows!=1 && rows!=2 && rows!=4 && rows!=8) return false;
+        if (!storage_) storage_=std::make_unique<Storage>();
+        auto& s=*storage_;
+        if (!plans_[rows]) {
+            cudaGraph_t graph = nullptr;
+            cuda_ops::check(cudaStreamBeginCapture(s.stream,cudaStreamCaptureModeThreadLocal),"begin decoder graph");
+            try {
+                cuda_ops::ScratchFrame scratch(s.scratch.get(),scratch_bytes,s.stream);
+                for (std::size_t l=0;l<layers.size();++l)
+                    layers[l].forward_device(s.hidden.get(),rows,s.metadata.get()+l*rows,64);
+            } catch (...) {
+                cudaStreamEndCapture(s.stream,&graph);
+                if (graph) cudaGraphDestroy(graph);
+                throw;
+            }
+            cuda_ops::check(cudaStreamEndCapture(s.stream,&graph),"end decoder graph");
+            const auto status=cudaGraphInstantiate(&plans_[rows],graph,nullptr,nullptr,0);
+            cudaGraphDestroy(graph);
+            cuda_ops::check(status,"instantiate decoder graph");
+        }
+        const auto bytes=rows*mc26::HIDDEN_SIZE*sizeof(float);
+        cuda_ops::check(cudaMemcpyAsync(s.hidden.get(),hidden,bytes,cudaMemcpyDeviceToDevice),"stage decoder state");
+        cuda_ops::check(cudaMemcpyAsync(s.metadata.get(),metadata,rows*layers.size()*sizeof(CacheRow),
+                                       cudaMemcpyDeviceToDevice),"stage decoder cache positions");
+        cuda_ops::check(cudaGraphLaunch(plans_[rows],nullptr),"launch decoder graph");
+        cuda_ops::check(cudaMemcpyAsync(hidden,s.hidden.get(),bytes,cudaMemcpyDeviceToDevice),"return decoder state");
+        return true;
+    }
+};
+thread_local DecodeGraphs* DecodeGraphs::current = nullptr;
+
+}
+
 struct PhiTinyMoEModel::Request {
     std::size_t slot;
     std::vector<int> input;
@@ -165,8 +227,12 @@ Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group, std::v
         }
         cuda_ops::DeviceBuffer<CacheRow> metadata(positions.size());
         metadata.upload(positions.data());
-        for (std::size_t l = 0; l < layers_.size(); ++l)
-            layers_[l].forward_device(hidden.get(), tokens.size(), metadata.get() + l*tokens.size(), longest);
+        const bool captured = tokens.size()==group.size() && DecodeGraphs::current &&
+            DecodeGraphs::current->run(layers_,hidden.get(),metadata.get(),tokens.size(),longest);
+        if (!captured) {
+            for (std::size_t l = 0; l < layers_.size(); ++l)
+                layers_[l].forward_device(hidden.get(),tokens.size(),metadata.get()+l*tokens.size(),longest);
+        }
         tensor_ops::gather_device(hidden.get(), tokens.size(), width, last_rows, last.get());
         tensor_ops::norm_device(last.get(), final_norm_weight_, final_norm_bias_, norm.get(), group.size());
         Tensor logits({group.size(), mc26::VOCAB_SIZE});
@@ -223,13 +289,15 @@ void PhiTinyMoEModel::serve_remote(std::size_t steps) const {
 }
 
 // Drain only arrivals visible through the course API. Idle workers take the
-// highest-priority ready prompts, preserving arrival order within a priority.
+// highest priority first, then shorter prompts to reduce prefill service time.
 struct PhiTinyMoEModel::ReadyQueue {
     struct Prompt {
         std::vector<int> tokens;
         std::size_t id;
     };
-    std::map<int, std::deque<Prompt>, std::greater<int>> ready;
+    // Negative priority sorts the most important requests first. Each bucket
+    // preserves arrival order among requests of equal priority and length.
+    std::map<std::pair<int, std::size_t>, std::deque<Prompt>> ready;
     std::mutex mutex;
 
     bool take(std::size_t limit, std::vector<std::vector<int>>& inputs, std::vector<std::size_t>& ids) {
@@ -241,7 +309,7 @@ struct PhiTinyMoEModel::ReadyQueue {
             std::vector<int> priorities;
             online_dequeue_requests(arrivals, arriving_ids, priorities, std::max(limit, pending));
             for (std::size_t i = 0; i < arrivals.size(); ++i)
-                ready[priorities[i]].push_back({std::move(arrivals[i]), arriving_ids[i]});
+                ready[{-priorities[i], arrivals[i].size()}].push_back({std::move(arrivals[i]), arriving_ids[i]});
         }
         inputs.clear();
         ids.clear();
@@ -278,9 +346,10 @@ void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
     int rank, size;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
+    const auto limit = batch_limit("MC_BATCH_SIZE", 1);
+    DecodeGraphs graphs(limit);
     if (rank != 0) return serve_remote(max_new_tokens);
 
-    const auto limit = batch_limit("MC_BATCH_SIZE", 1);
     ReadyQueue queue;
     std::vector<std::future<void>> dispatchers;
     for (int peer = 1; peer < size; ++peer)

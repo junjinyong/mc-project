@@ -164,9 +164,9 @@ void attend_device(const float* q, const float* keys, const float* values, float
                    unsigned offset, const CacheRow* metadata, std::size_t rows, std::size_t longest) {
     const dim3 grid(rows,mc26::NUM_KV_HEADS);
     if (longest <= 32)
-        short_attention<32><<<grid,128>>>(q,keys,values,out,offset,metadata);
+        short_attention<32><<<grid,128,0,cuda_ops::forward_stream()>>>(q,keys,values,out,offset,metadata);
     else if (longest <= 64)
-        short_attention<64><<<grid,128>>>(q,keys,values,out,offset,metadata);
+        short_attention<64><<<grid,128,0,cuda_ops::forward_stream()>>>(q,keys,values,out,offset,metadata);
     else
         attention_kernel<<<dim3(rows,mc26::NUM_ATTENTION_HEADS),128,
                            std::min(longest,mc26::SLIDING_WINDOW)*sizeof(float)>>>(q,keys,values,out,offset,metadata);
@@ -400,11 +400,14 @@ __global__ void make_routed_tiles(const int* selected, int choices, ExpertTile* 
     }
 }
 
+template<bool residual>
 __global__ void combine_slots(const float* slots, float* output, int width, int count) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         const int first = (i / width) * (2 * width) + i % width;
-        output[i] = 0.5f * slots[first] + 0.5f * slots[first + width];
+        const float sum = 0.5f * slots[first] + 0.5f * slots[first + width];
+        if constexpr (residual) output[i] += sum;
+        else output[i] = sum;
     }
 }
 }
@@ -413,17 +416,18 @@ struct PhiMoE::DeviceWeights {
     std::array<PackedMatrix, 3 * mc26::NUM_EXPERTS> packed;
     cuda_ops::DeviceBuffer<PackedExperts> table{1};
     int device;
-    void project(const float* input, const float* router, float* output, std::size_t rows) const {
+    void project(const float* input, const float* router, float* output, std::size_t rows, bool residual) const {
         const int choices = 2 * rows;
         const int capacity = std::min(choices, int(mc26::NUM_EXPERTS) + choices / routed_rows);
         cuda_ops::DeviceBuffer<int> selected(choices), count(1);
         cuda_ops::DeviceBuffer<ExpertTile> jobs(capacity);
         cuda_ops::DeviceBuffer<float> slots(choices * mc26::HIDDEN_SIZE);
-        project_and_route<<<rows,dim3(32,mc26::NUM_EXPERTS)>>>(input, router, selected.get());
-        make_routed_tiles<<<1,dim3(32,mc26::NUM_EXPERTS)>>>(selected.get(), choices, jobs.get(), count.get());
+        project_and_route<<<rows,dim3(32,mc26::NUM_EXPERTS),0,cuda_ops::forward_stream()>>>(input, router, selected.get());
+        make_routed_tiles<<<1,dim3(32,mc26::NUM_EXPERTS),0,cuda_ops::forward_stream()>>>(selected.get(), choices, jobs.get(), count.get());
         tensor_ops::project_experts(jobs.get(), count.get(), capacity, table.get(), input, slots.get());
         const auto elements = rows * mc26::HIDDEN_SIZE;
-        combine_slots<<<(elements+255)/256,256>>>(slots.get(), output, mc26::HIDDEN_SIZE, elements);
+        if (residual) combine_slots<true><<<(elements+255)/256,256,0,cuda_ops::forward_stream()>>>(slots.get(),output,mc26::HIDDEN_SIZE,elements);
+        else combine_slots<false><<<(elements+255)/256,256,0,cuda_ops::forward_stream()>>>(slots.get(),output,mc26::HIDDEN_SIZE,elements);
         cuda_ops::check(cudaGetLastError(), "grouped experts");
     }
 };
@@ -455,8 +459,8 @@ PhiMoE::PhiMoE(const ModelLoader& loader, std::size_t layer_idx) {
     }
 }
 
-void PhiMoE::forward_device(const float* x, float* y, std::size_t rows) const {
-    device_weights_->project(x, TensorInput(gate_).device_data, y, rows);
+void PhiMoE::forward_device(const float* x, float* y, std::size_t rows, bool residual) const {
+    device_weights_->project(x, TensorInput(gate_).device_data, y, rows, residual);
 }
 
 void PhiMoE::forward(const Tensor& x, Tensor& y) const {
@@ -537,7 +541,7 @@ void PhiAttention::forward_device(const float* input, float* output, std::size_t
     q_proj_.forward_device(input, q.get(), rows);
     k_proj_.forward_device(input, k.get(), rows);
     v_proj_.forward_device(input, v.get(), rows);
-    rotate_and_append<<<dim3(rows, mc26::NUM_ATTENTION_HEADS + mc26::NUM_KV_HEADS), mc26::HEAD_DIM / 2>>>(
+    rotate_and_append<<<dim3(rows, mc26::NUM_ATTENTION_HEADS + mc26::NUM_KV_HEADS), mc26::HEAD_DIM / 2,0,cuda_ops::forward_stream()>>>(
         q.get(), k.get(), v.get(), metadata);
     attend_device(q.get(),nullptr,nullptr,context.get(),0,metadata,rows,longest);
     o_proj_.forward_device(context.get(), output, rows);
@@ -627,10 +631,8 @@ void PhiDecoderLayer::forward_device(float* hidden, std::size_t rows, const Cach
     cuda_ops::DeviceBuffer<float> norm(count), update(count);
     tensor_ops::norm_device(hidden, input_norm_weight_, input_norm_bias_, norm.get(), rows);
     attention_.forward_device(norm.get(), update.get(), rows, metadata, longest);
-    tensor_ops::add_device(hidden, update.get(), count);
-    tensor_ops::norm_device(hidden, post_norm_weight_, post_norm_bias_, norm.get(), rows);
-    moe_.forward_device(norm.get(), update.get(), rows);
-    tensor_ops::add_device(hidden, update.get(), count);
+    tensor_ops::residual_norm_device(hidden,update.get(),post_norm_weight_,post_norm_bias_,norm.get(),rows);
+    moe_.forward_device(norm.get(),hidden,rows,true);
 }
 
 void PhiDecoderLayer::forward(const Tensor& x, Tensor& y, const std::vector<AttentionSpan>& spans) const {

@@ -9,6 +9,25 @@
 #include <stdexcept>
 #include <utility>
 
+thread_local cuda_ops::ScratchFrame* cuda_ops::ScratchFrame::current = nullptr;
+
+cuda_ops::ScratchFrame::ScratchFrame(unsigned char* base, std::size_t bytes, cudaStream_t stream)
+    : stream(stream), previous_(current), base_(base), capacity_(bytes) { current = this; }
+cuda_ops::ScratchFrame::~ScratchFrame() { current = previous_; }
+
+void* cuda_ops::ScratchFrame::acquire(std::size_t bytes) {
+    const auto aligned = (bytes + 255) & ~std::size_t(255);
+    if (!base_ || aligned > capacity_ - top_) return nullptr;
+    auto* next = base_ + top_;
+    top_ += aligned;
+    return next;
+}
+
+void cuda_ops::ScratchFrame::release(void* ptr, std::size_t bytes) {
+    const auto aligned = (bytes + 255) & ~std::size_t(255);
+    if (static_cast<unsigned char*>(ptr) + aligned == base_ + top_) top_ -= aligned;
+}
+
 bool cuda_ops::available() {
     static const bool present = [] {
         int count = 0;
@@ -189,6 +208,42 @@ __global__ void layer_norm_kernel(const float* x, const float* weight, const flo
         y[blockIdx.x*h + j] = (row[j] - mean) * inv * weight[j] + bias[j];
 }
 
+// One block owns a hidden row. Keep its 16 elements per thread in registers
+// through both reductions and combine the residual update when available.
+template<bool add_residual>
+__global__ void hidden_norm(const float* input, const float* update, float* residual,
+                            const float* weight, const float* bias, float* output) {
+    constexpr int width = mc26::HIDDEN_SIZE, items = width/threads;
+    static_assert(width % threads == 0);
+    __shared__ float sums[32], squares[32];
+    const int base = blockIdx.x*width + threadIdx.x;
+    float values[items], sum = 0.0f;
+    #pragma unroll
+    for (int i=0;i<items;++i) {
+        const int pos = base + i*threads;
+        float value = input[pos];
+        if constexpr (add_residual) {
+            value += update[pos];
+            residual[pos] = value;
+        }
+        values[i] = value;
+        sum += value;
+    }
+    const float mean = block_sum(sum,sums)/float(width);
+    float variance = 0.0f;
+    #pragma unroll
+    for (int i=0;i<items;++i) {
+        values[i] -= mean;
+        variance += values[i]*values[i];
+    }
+    const float inv = 1.0f/sqrtf(block_sum(variance,squares)/float(width) + mc26::NORM_EPS);
+    #pragma unroll
+    for (int i=0;i<items;++i) {
+        const int col = threadIdx.x+i*threads;
+        output[blockIdx.x*width+col] = values[i]*inv*weight[col]+bias[col];
+    }
+}
+
 __global__ void rope_kernel(float* q, float* k, std::size_t pairs, std::size_t q_heads,
                             std::size_t kv_heads, std::size_t head_dim, float theta,
                             std::size_t q_stride, std::size_t k_stride, std::size_t position_offset) {
@@ -302,12 +357,12 @@ void launch_matmul(const float* a, const float* b, float* c, std::size_t m,
                    std::size_t n, std::size_t k) {
     if (m == 1) {
         constexpr unsigned outputs = 32;
-        matvec_kernel<<<(n + outputs - 1) / outputs, outputs>>>(a, b, c, n, k);
+        matvec_kernel<<<(n + outputs - 1) / outputs, outputs,0,cuda_ops::forward_stream()>>>(a, b, c, n, k);
         cuda_ops::check(cudaGetLastError(), "matvec_kernel");
         return;
     }
     const dim3 grid((n + tile - 1) / tile, (m + tile - 1) / tile);
-    matmul_transposed_kernel<<<grid, dim3(tile, tile)>>>(a, b, c, m, n, k);
+    matmul_transposed_kernel<<<grid, dim3(tile, tile),0,cuda_ops::forward_stream()>>>(a, b, c, m, n, k);
     cuda_ops::check(cudaGetLastError(), "matmul_transposed_kernel");
 }
 }
@@ -358,17 +413,24 @@ void project_device(const float* input, TensorInput weight, const float* bias,
     launch_matmul(input, weight.device_data, output, rows, n, k);
     if (bias) {
         const auto count = rows * n;
-        pointwise_kernel<Pointwise::bias><<<(count + threads - 1)/threads,threads>>>(
+        pointwise_kernel<Pointwise::bias><<<(count + threads - 1)/threads,threads,0,cuda_ops::forward_stream()>>>(
             output, bias, output, count, n);
     }
 }
 void norm_device(const float* input, TensorInput weight, TensorInput bias,
                  float* output, std::size_t rows) {
-    layer_norm_kernel<<<rows, threads>>>(input, weight.device_data, bias.device_data,
-                                        weight.host.size(), mc26::NORM_EPS, output);
+    if (weight.host.size() == mc26::HIDDEN_SIZE)
+        hidden_norm<false><<<rows,threads,0,cuda_ops::forward_stream()>>>(input,nullptr,nullptr,weight.device_data,bias.device_data,output);
+    else
+        layer_norm_kernel<<<rows,threads,0,cuda_ops::forward_stream()>>>(input,weight.device_data,bias.device_data,
+                                            weight.host.size(),mc26::NORM_EPS,output);
+}
+void residual_norm_device(float* hidden, const float* update, TensorInput weight, TensorInput bias,
+                          float* normalized, std::size_t rows) {
+    hidden_norm<true><<<rows,threads,0,cuda_ops::forward_stream()>>>(hidden,update,hidden,weight.device_data,bias.device_data,normalized);
 }
 void add_device(float* residual, const float* update, std::size_t count) {
-    pointwise_kernel<Pointwise::add><<<(count+threads-1)/threads,threads>>>(
+    pointwise_kernel<Pointwise::add><<<(count+threads-1)/threads,threads,0,cuda_ops::forward_stream()>>>(
         residual, update, residual, count, count);
 }
 void gather_device(const float* source, std::size_t source_rows, std::size_t width,
@@ -544,7 +606,7 @@ void layer_norm(const Tensor& x, TensorInput scale, TensorInput shift, float eps
         DeviceInput dw(scale), db(shift);
         cuda_ops::DeviceBuffer<float> dx(x.size()), dy(y.size());
         dx.upload(x.data());
-        layer_norm_kernel<<<rows, threads>>>(dx.get(), dw.get(), db.get(), h, eps, dy.get());
+        layer_norm_kernel<<<rows, threads,0,cuda_ops::forward_stream()>>>(dx.get(), dw.get(), db.get(), h, eps, dy.get());
         cuda_ops::check(cudaGetLastError(), "layer_norm_kernel");
         dy.download(y.data());
         return;
@@ -714,9 +776,9 @@ bool PackedMatrix::project(const float* x, const float* bias, float* y, std::siz
     const int splits = std::min(std::max(1, kt/8), (512+blocks-1)/blocks);
     cuda_ops::DeviceBuffer<__half> input(std::size_t(mt)*kt*512);
     cuda_ops::DeviceBuffer<float> partial(std::size_t(splits)*mt*nt*256);
-    pack_activation_tiles<<<(mt*16*k+255)/256,256>>>(x,input.get(),rows,k);
-    tensor_core_projection<Projection::dense><<<dim3((nt+3)/4,mt,splits),128>>>(input.get(),storage_->weight.get(),partial.get(),nt,kt,mt,nullptr,nullptr,nullptr);
-    finish_projection<<<(rows*n+255)/256,256>>>(partial.get(),bias,y,rows,n,mt,splits,storage_->inverse_scale);
+    pack_activation_tiles<<<(mt*16*k+255)/256,256,0,cuda_ops::forward_stream()>>>(x,input.get(),rows,k);
+    tensor_core_projection<Projection::dense><<<dim3((nt+3)/4,mt,splits),128,0,cuda_ops::forward_stream()>>>(input.get(),storage_->weight.get(),partial.get(),nt,kt,mt,nullptr,nullptr,nullptr);
+    finish_projection<<<(rows*n+255)/256,256,0,cuda_ops::forward_stream()>>>(partial.get(),bias,y,rows,n,mt,splits,storage_->inverse_scale);
     cuda_ops::check(cudaGetLastError(), "tensor core projection");
     return true;
 }
@@ -780,14 +842,14 @@ void tensor_ops::project_experts(const ExpertTile* jobs, const int* count, int c
     cuda_ops::DeviceBuffer<__half> packed(std::size_t(capacity)*16*hidden*2),
                                    middle(std::size_t(capacity)*16*inner*2);
     cuda_ops::DeviceBuffer<float> partial(std::size_t(capacity)*16*std::max(splits*2*inner,hidden));
-    pack_expert_inputs<<<dim3(16*hidden/256,capacity),256>>>(jobs,count,input,packed.get());
-    tensor_core_projection<Projection::expert_gate_up><<<dim3(gate_tiles/4,capacity,splits),128>>>(
+    pack_expert_inputs<<<dim3(16*hidden/256,capacity),256,0,cuda_ops::forward_stream()>>>(jobs,count,input,packed.get());
+    tensor_core_projection<Projection::expert_gate_up><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
         packed.get(),nullptr,partial.get(),gate_tiles,hidden/16,capacity,jobs,count,weights);
-    finish_experts<true><<<dim3(16*inner/256,capacity),256>>>(
+    finish_experts<true><<<dim3(16*inner/256,capacity),256,0,cuda_ops::forward_stream()>>>(
         jobs,count,weights,partial.get(),middle.get(),nullptr,capacity,splits);
-    tensor_core_projection<Projection::expert_down><<<dim3(down_tiles/4,capacity),128>>>(
+    tensor_core_projection<Projection::expert_down><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
         middle.get(),nullptr,partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
-    finish_experts<false><<<dim3(16*hidden/256,capacity),256>>>(
+    finish_experts<false><<<dim3(16*hidden/256,capacity),256,0,cuda_ops::forward_stream()>>>(
         jobs,count,weights,partial.get(),nullptr,slots,capacity,1);
     cuda_ops::check(cudaGetLastError(), "tensor core expert projections");
 }

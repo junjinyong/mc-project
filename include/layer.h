@@ -33,7 +33,7 @@ class PhiMoE {
 public:
     PhiMoE(const ModelLoader& loader, std::size_t layer_idx);
     void forward(const Tensor& x, Tensor& y) const;
-    void forward_device(const float* x, float* y, std::size_t rows) const;
+    void forward_device(const float* x, float* y, std::size_t rows, bool residual = false) const;
 private:
     struct DeviceWeights;
     std::shared_ptr<const DeviceWeights> device_weights_;
