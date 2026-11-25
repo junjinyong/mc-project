@@ -95,6 +95,7 @@ class ModelWeight {
 public:
     ModelWeight() = default;
     explicit ModelWeight(Tensor values);
+    void release_device_copy() { storage_.reset(); }
     operator TensorInput() const;
     std::size_t size() const { return host_.size(); }
     std::size_t size(std::size_t dim) const { return host_.size(dim); }
@@ -105,11 +106,24 @@ private:
     std::shared_ptr<const Storage> storage_;
 };
 
+// Slots identify one of a token's two expert choices. A warp computes one
+// 16-row tile, including zero padding for experts with fewer assigned tokens.
+struct ExpertTile {
+    int expert, count, slot[16];
+};
+struct PackedWeightView {
+    const void* data;
+    float inverse_scale;
+};
+struct PackedExperts {
+    PackedWeightView gate[16], up[16], down[16];
+};
 // Tile-major FP16 storage and FP32 accumulation for model projections.
 class PackedMatrix {
 public:
     PackedMatrix() = default;
     explicit PackedMatrix(TensorInput matrix);
+    PackedWeightView view() const;
     bool project(const float* x, const float* bias, float* y, std::size_t rows) const;
 private:
     struct Storage;
@@ -117,6 +131,8 @@ private:
 };
 
 namespace tensor_ops {
+void project_experts(const ExpertTile* jobs, const int* count, int capacity,
+                     const PackedExperts* weights, const float* input, float* slots);
 void project_device(const float* input, TensorInput weight, const float* bias, float* output, std::size_t rows);
 void norm_device(const float* input, TensorInput weight, TensorInput bias, float* output, std::size_t rows);
 void add_device(float* residual, const float* update, std::size_t count);

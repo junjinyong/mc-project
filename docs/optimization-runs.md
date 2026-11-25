@@ -12,6 +12,7 @@ Use one MPI rank per RTX 3090, two nodes, 1,024 requests, validation on and warm
 | native-fp32 | 42 | 2,885.5 | 0/1,024 | 157.21 |
 | dense-tc | 42 | 1,428.2 | 0/1,024 | 266.58 |
 | dense-tc | 73 | 1,465.8 | 0/1,024 | 266.71 |
+| experts-tc | 42 | 878.3 | 0/1,024 | 360.47 |
 
 **Small-row expert projections.** The original decode trace spent 407 ms in separate gate/up projections for two to four routed tokens. One warp now reads contiguous FP32 gate and up weights for one output channel, shares both weight loads across the routed tokens, reduces the dot products and applies SiLU and multiplication. Under the full workload, seed 42 improved by 12.19%. On one GPU the 32-request seed-73 validation passed with zero mismatches. [Original Nsight evidence](kernel-profile.md)
 
@@ -26,3 +27,5 @@ The six-shape MLP test matched the frozen CPU reference within `1.12e-7`. In the
 In the GPU-resident seed-73 Systems trace (job 100025), 16 requests packed 274 prompt rows and then ran seven decode passes. Of 241.5 ms of prefill kernel time, 139.2 ms went to dense projections and 84.0 ms to experts. Of 333.5 ms of decode kernels, dense projections took 176.5 ms, experts 87.9 ms and layer norms 57.8 ms. The seven passes issued 245 synchronous copies; measured transfer time was 0.92 ms. The longer host API durations include waiting for earlier GPU work. Reproduce with `MC_PROFILE_REQUESTS=128` and the Systems capture in [the projection guide](kernel-profile.md).
 
 **Tensor Core dense projections.** Store attention and language-head matrices as 16×16 half-precision tiles with a power-of-two scale per matrix. Split FP32 activations into a leading FP16 value and an FP16 residual. Multiply both by the same weights with WMMA, then combine their FP32 accumulators across short K segments. Bias is applied after rescaling. Packed and cached decoder tests agreed with the frozen CPU implementation within `2.39e-7`. Full evaluator jobs 100031 and 100032 passed on seeds 42 and 73. Seed 42 was 50.5% faster in weighted E2E than the resident-FP32 snapshot.
+
+**Grouped Tensor Core experts.** Group the two selected slots per token into 16-row expert tiles. Gate and up share packed inputs and one grid, then activation and packing feed the down projection. The device retains a scaled FP16 representation of each expert matrix and the host retains its original FP32 weights. The maximum absolute error in the standalone MoE CPU comparison was `8.65e-7`. Packed and cached decoder tests also passed. Job 100036 reduced seed-42 weighted E2E by 38.5% from dense-tc.

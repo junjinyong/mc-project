@@ -15,7 +15,8 @@ requests=${MC_PROFILE_REQUESTS:-32}
 for action in "$@"; do
     case "$action" in
         build)
-            cp -R Makefile src include "$work/"
+            source_dir=${MC_PROFILE_SOURCE:-.}
+            cp -R "$source_dir/Makefile" "$source_dir/src" "$source_dir/include" "$work/"
             patch --batch --fuzz=0 -d "$work" -p1 < docs/validation/projection-ranges.patch
             make -C "$work" -f Makefile -f - -j6 NVCC="/usr/local/cuda/bin/nvcc -lineinfo" all <<< 'LDFLAGS += -ldl'
             ;;

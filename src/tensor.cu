@@ -606,11 +606,26 @@ __global__ void pack_activation_tiles(const float* input, __half* packed, int m,
     packed[offset+256] = __float2half_rn(x - __half2float(hi));
 }
 
+enum class Projection { dense, expert_gate_up, expert_down };
+
+template<Projection mode>
 __global__ void tensor_core_projection(const __half* input, const __half* weight, float* partial,
-                                       int nt, int kt, int mt) {
+                                       int nt, int kt, int mt, const ExpertTile* jobs,
+                                       const int* count, const PackedExperts* experts) {
     const int tile_n = blockIdx.x * 4 + threadIdx.x/32;
     if (tile_n >= nt) return;
     const int tile_m = blockIdx.y;
+    int weight_tile = tile_n;
+    if constexpr (mode != Projection::dense) {
+        if (tile_m >= *count) return;
+        const int e = jobs[tile_m].expert;
+        if constexpr (mode == Projection::expert_gate_up) {
+            weight = static_cast<const __half*>(tile_n < nt/2 ? experts->gate[e].data : experts->up[e].data);
+            weight_tile = tile_n % (nt/2);
+        } else {
+            weight = static_cast<const __half*>(experts->down[e].data);
+        }
+    }
     const int first = blockIdx.z * kt / gridDim.z, end = (blockIdx.z + 1) * kt / gridDim.z;
     using Acc = wmma::fragment<wmma::accumulator,16,16,16,float>;
     Acc total;
@@ -625,7 +640,7 @@ __global__ void tensor_core_projection(const __half* input, const __half* weight
             const __half* x = input + (tile_m*kt + p)*512;
             wmma::load_matrix_sync(a, x, 16);
             wmma::load_matrix_sync(residual, x+256, 16);
-            wmma::load_matrix_sync(b, weight + (tile_n*kt+p)*256, 16);
+            wmma::load_matrix_sync(b, weight + (weight_tile*kt+p)*256, 16);
             wmma::mma_sync(high,a,b,high);
             wmma::mma_sync(low,residual,b,low);
         }
@@ -679,8 +694,79 @@ bool PackedMatrix::project(const float* x, const float* bias, float* y, std::siz
     cuda_ops::DeviceBuffer<__half> input(std::size_t(mt)*kt*512);
     cuda_ops::DeviceBuffer<float> partial(std::size_t(splits)*mt*nt*256);
     pack_activation_tiles<<<(mt*16*k+255)/256,256>>>(x,input.get(),rows,k);
-    tensor_core_projection<<<dim3((nt+3)/4,mt,splits),128>>>(input.get(),storage_->weight.get(),partial.get(),nt,kt,mt);
+    tensor_core_projection<Projection::dense><<<dim3((nt+3)/4,mt,splits),128>>>(input.get(),storage_->weight.get(),partial.get(),nt,kt,mt,nullptr,nullptr,nullptr);
     finish_projection<<<(rows*n+255)/256,256>>>(partial.get(),bias,y,rows,n,mt,splits,storage_->inverse_scale);
     cuda_ops::check(cudaGetLastError(), "tensor core projection");
     return true;
+}
+
+PackedWeightView PackedMatrix::view() const {
+    return {storage_->weight.get(), storage_->inverse_scale};
+}
+
+namespace {
+// Reorder real token rows into expert tiles and preserve a second FP16
+// component for the residual of each FP32 activation.
+__global__ void pack_expert_inputs(const ExpertTile* tiles, const int* count,
+                                   const float* x, __half* packed) {
+    constexpr int k = mc26::HIDDEN_SIZE;
+    const int tile = blockIdx.y, row = blockIdx.x / (k / 256);
+    if (tile >= *count) return;
+    const int col = blockIdx.x % (k / 256) * 256 + threadIdx.x;
+    const float value = row < tiles[tile].count ? x[(tiles[tile].slot[row] / 2) * k + col] : 0.0f;
+    const int offset = (tile * (k/16) + col/16)*512 + row*16 + col%16;
+    const __half hi = __float2half_rn(value);
+    packed[offset] = hi;
+    packed[offset+256] = __float2half_rn(value - __half2float(hi));
+}
+
+template<bool activate>
+__global__ void finish_experts(const ExpertTile* jobs, const int* count, const PackedExperts* weights,
+                               const float* partial, __half* middle, float* output, int capacity, int splits) {
+    constexpr int n = activate ? mc26::EXPERT_INTERMEDIATE_SIZE : mc26::HIDDEN_SIZE;
+    constexpr int stride = activate ? 2*n : n;
+    const int tile = blockIdx.y;
+    if (tile >= *count) return;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = i/n, col = i%n, expert = jobs[tile].expert;
+    if constexpr (!activate) { if (row >= jobs[tile].count) return; }
+    const int off = tile*16*stride + (col/16)*256 + row*16 + col%16;
+    float sum = 0.0f, up = 0.0f;
+    for (int s=0; s<splits; ++s) {
+        const float* part = partial + s*capacity*16*stride + off;
+        sum += part[0];
+        if constexpr (activate) up += part[16*n];
+    }
+    if constexpr (activate) {
+        sum *= weights->gate[expert].inverse_scale;
+        up *= weights->up[expert].inverse_scale;
+        const float value = (sum / (1.0f + static_cast<float>(exp(-double(sum))))) * up;
+        const int index = (tile*(n/16)+col/16)*512 + row*16 + col%16;
+        const __half hi = __float2half_rn(value);
+        middle[index] = hi;
+        middle[index+256] = __float2half_rn(value - __half2float(hi));
+    } else {
+        output[jobs[tile].slot[row]*n + col] = sum * weights->down[expert].inverse_scale;
+    }
+}
+}
+
+void tensor_ops::project_experts(const ExpertTile* jobs, const int* count, int capacity,
+                                 const PackedExperts* weights, const float* input, float* slots) {
+    constexpr int hidden = mc26::HIDDEN_SIZE, inner = mc26::EXPERT_INTERMEDIATE_SIZE;
+    constexpr int gate_tiles = 2*inner/16, down_tiles = hidden/16;
+    const int splits = std::min(16, (512 + capacity*(gate_tiles/4)-1)/(capacity*(gate_tiles/4)));
+    cuda_ops::DeviceBuffer<__half> packed(std::size_t(capacity)*16*hidden*2),
+                                   middle(std::size_t(capacity)*16*inner*2);
+    cuda_ops::DeviceBuffer<float> partial(std::size_t(capacity)*16*std::max(splits*2*inner,hidden));
+    pack_expert_inputs<<<dim3(16*hidden/256,capacity),256>>>(jobs,count,input,packed.get());
+    tensor_core_projection<Projection::expert_gate_up><<<dim3(gate_tiles/4,capacity,splits),128>>>(
+        packed.get(),nullptr,partial.get(),gate_tiles,hidden/16,capacity,jobs,count,weights);
+    finish_experts<true><<<dim3(16*inner/256,capacity),256>>>(
+        jobs,count,weights,partial.get(),middle.get(),nullptr,capacity,splits);
+    tensor_core_projection<Projection::expert_down><<<dim3(down_tiles/4,capacity),128>>>(
+        middle.get(),nullptr,partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
+    finish_experts<false><<<dim3(16*hidden/256,capacity),256>>>(
+        jobs,count,weights,partial.get(),nullptr,slots,capacity,1);
+    cuda_ops::check(cudaGetLastError(), "tensor core expert projections");
 }
