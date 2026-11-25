@@ -1,3 +1,49 @@
+# Local course materials
+/docs/lecture-notes/
+
+# Project build and inference outputs
+/obj/
+/build/
+/main
+/outputs.bin
+
+# Visualization environment created by tools/set_env.sh
+/.venv/
+/get-pip.py
+
+# C++ object and dependency files
+*.d
+*.o
+*.obj
+*.lo
+*.slo
+
+# Precompiled headers and compiled modules
+*.gch
+*.pch
+*.pcm
+*.gcm
+*.ifc
+gcm.cache/
+
+# Static and shared libraries
+*.a
+*.lib
+*.la
+*.lai
+*.so
+*.so.*
+*.dylib
+*.dll
+
+# Executables and debug symbols
+*.exe
+*.out
+*.app
+*.pdb
+*.dSYM/
+
+# CUDA compiler intermediates
 *.i
 *.ii
 *.gpu
