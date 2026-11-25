@@ -75,7 +75,7 @@ cmp obj/decode8.bin obj/packed8.bin
 ./run.sh -v -n 1024 -o obj/grading-42.bin
 ```
 
-Local comparison binaries, logs, outputs and profiling artifacts are in `obj/validation/batching/`.
+Historical evaluator results are consolidated in `obj/validation/historical-runs.tsv`. Selected default-run logs remain in `obj/validation/batching/`. The commands above regenerate comparison outputs.
 
 ## Benchmark preparation check
 

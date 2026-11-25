@@ -113,13 +113,15 @@ def run(args):
     write_json(out / "run.json", record)
     log = out / "evaluator.log"
     print(f"Evidence: {out}\nReproduce: {repro}", flush=True)
-    with log.open("w") as stream:
-        subprocess.run(command, cwd=directory, env={**os.environ, **env}, stdout=stream,
-                       stderr=subprocess.STDOUT, check=True)
-    record["metrics"] = parse_metrics(log.read_text(), args.requests, args.warmup)
-    write_json(out / "result.json", record)
-    if not args.keep_output:
-        output.unlink()
+    try:
+        with log.open("w") as stream:
+            subprocess.run(command, cwd=directory, env={**os.environ, **env}, stdout=stream,
+                           stderr=subprocess.STDOUT, check=True)
+        record["metrics"] = parse_metrics(log.read_text(), args.requests, args.warmup)
+        write_json(out / "result.json", record)
+    finally:
+        if not args.keep_output:
+            output.unlink(missing_ok=True)
     print(summary(record))
 
 

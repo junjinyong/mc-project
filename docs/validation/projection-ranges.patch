@@ -85,11 +85,17 @@
      if (m == 1) {
          constexpr unsigned outputs = 32;
          matvec_kernel<<<(n + outputs - 1) / outputs, outputs>>>(a, b, c, n, k);
-@@ -368,6 +401,7 @@
-     cuda_ops::DeviceBuffer<float> input(x.size()), gated(count), expanded(single_token ? 0 : count);
+@@ -399,11 +432,13 @@
      input.upload(x.data());
      if (single_token) {
 +        ProfileProjection tag("gate_up", 1, inner, hidden, true);
          constexpr int outputs = 4;
          expert_gate_up_kernel<<<(inner + outputs - 1) / outputs, outputs>>>(
              reinterpret_cast<const float4*>(input.get()), reinterpret_cast<const float4*>(wg.get()),
+             reinterpret_cast<const float4*>(wu.get()), gated.get(), inner, hidden / 4);
+         cuda_ops::check(cudaGetLastError(), "expert gate and up projections");
+     } else if (small) {
++        ProfileProjection tag("gate_up", rows, inner, hidden);
+         const auto* x4 = reinterpret_cast<const float4*>(input.get());
+         const auto* g4 = reinterpret_cast<const float4*>(wg.get());
+         const auto* u4 = reinterpret_cast<const float4*>(wu.get());

@@ -4,6 +4,8 @@ Optimize online Phi-tiny-MoE-instruct inference on the course CPU/GPU cluster. R
 
 Commit and push verified project milestones to GitHub as work progresses. Use branches when useful for experiments. Stage changes from the repository root with `git add .` and use one concise line for each commit message. Lecture PDFs under `docs/lecture-notes/` are local references excluded from Git.
 
+Keep experiment storage small. Record settings, revision, latency, mismatches and conclusions before discarding old logs. Retain representative before/after profiles and current correctness fixtures. Remove bulk logits after validation or byte comparison and regenerate SQLite/CSV exports from the selected raw reports as needed.
+
 ## What earns points
 
 - **Performance (90 points).** Minimize priority-weighted mean latency from scheduled arrival to submission on rank 0, including waiting and communication. For each valid run, `grading E2E = sum(priority × latency) / sum(priority) × (1 + 0.01 × mismatched requests)`. The score uses the reciprocal of the mean across five grader-selected seeds on a log scale.
@@ -41,3 +43,5 @@ Use the repository skill [mc-inference-experiment](.agents/skills/mc-inference-e
 **2026-11-25.** Commit `40857b3` uses one independent FP32 worker per GPU and immediate partial batches with caps 16/16. For 1,024 requests on seed 42 it measured 16,061 ms weighted E2E on eight GPUs and 29,281–30,862 ms in two four-GPU repeats. The four-GPU seed-73 run measured 31,686 ms. All had zero mismatches. The kernel suite passed 20 GPU groups and four CPU fallback checks. In a full batch on one GPU, two- to four-row expert gate/up projections took 407 of 1,056 ms of decode kernel time. A two-row launch reached 11.3% SM throughput and 6.7% DRAM throughput. Next, test a specialized small-row gate/up kernel with both batch caps fixed. [Nsight results and reproduction](docs/kernel-profile.md) · [Batching and grading runs](docs/gpu-batching.md) · [Four-worker baseline](docs/request-workers.md) · [Single-GPU history](docs/incremental-decode.md) · [Resident weights](docs/weight-residency.md) · [CPU profile](docs/cpu-baseline.md)
 
 Maintain this file as the entry point for a new agent. Refresh the handoff after a verified result or decision. Distinguish measurements from hypotheses, remove superseded details, and date historical findings worth keeping. When notes grow, move detailed evidence into English Markdown under `docs/` and link it here. Periodically consolidate those notes and check the links.
+
+**Active optimization run.** Small-row gate/up fusion measured 14,103.6 ms weighted E2E, zero mismatches, eight GPUs, seed 42. Follow the [optimization experiment log](docs/optimization-runs.md) for subsequent bottlenecks and comparisons.

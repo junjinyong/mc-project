@@ -59,11 +59,11 @@ On November 25, 2026, we built `e031325` separately and compared it with the ref
 | 17 | 2 | 1 | 780.822 ms | 778.748 ms | −0.27% |
 | 73 | 16 | 1 | 5,447.770 ms | 5,443.805 ms | −0.07% |
 
-Seed 42 shows arithmetic means with alternating execution order. Individual runs spanned 724.6–739.2 ms before and 723.1–736.5 ms after. All 19 GPU test groups passed. With GPUs hidden, RoPE, attention and a decoder layer matched the CPU oracle exactly on the tested inputs. A separate 2,049-position CPU attention check passed the analytic window test (maximum absolute error `1.53e-5`). Local paired logs and outputs are in `obj/validation/readability/`.
+Seed 42 shows arithmetic means with alternating execution order. Individual runs spanned 724.6–739.2 ms before and 723.1–736.5 ms after. All 19 GPU test groups passed. With GPUs hidden, RoPE, attention and a decoder layer matched the CPU oracle exactly on the tested inputs. A separate 2,049-position CPU attention check passed the analytic window test (maximum absolute error `1.53e-5`). Per-run timing and mismatch summaries are retained in `obj/validation/historical-runs.tsv`.
 
 ## Reproduction
 
-Run from the repository root on the login node. Use revision `e031325` for the historical checkpoint above or the current tree to validate current sources. The script builds on a compute node and compares to the frozen CPU starter. The launcher allocates its own node. Set the GPU count explicitly to reproduce this single-GPU experiment. Historical logs and traces under `obj/validation/` use the prefixes `mlp1`, `kv2` and `ordered3`.
+Run from the repository root on the login node. Use revision `e031325` for the historical checkpoint above or the current tree to validate current sources. The script builds on a compute node and compares to the frozen CPU starter. The launcher allocates its own node. Set the GPU count explicitly to reproduce this single-GPU experiment. The historical summary uses the prefixes `mlp1`, `kv2` and `ordered3`.
 
 ```bash
 squeue -p mc

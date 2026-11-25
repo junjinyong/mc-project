@@ -231,6 +231,35 @@ __global__ void expert_gate_up_kernel(const float4* input, const float4* gate,
     out[row] = (g / (1.0f + static_cast<float>(exp(-static_cast<double>(g))))) * u;
 }
 
+// One warp consumes contiguous weights for one output, reusing them across routed rows.
+template<int rows>
+__global__ void small_expert_gate_up(const float4* input, const float4* gate,
+                                     const float4* up, float* out, int inner, int vectors) {
+    const int col = blockIdx.x * blockDim.y + threadIdx.y;
+    if (col >= inner) return;
+    float g[rows]{}, u[rows]{};
+    for (int i = threadIdx.x; i < vectors; i += warpSize) {
+        const float4 a = gate[col * vectors + i], b = up[col * vectors + i];
+        #pragma unroll
+        for (int r = 0; r < rows; ++r) {
+            const float4 x = input[r * vectors + i];
+            g[r] += x.x * a.x; u[r] += x.x * b.x;
+            g[r] += x.y * a.y; u[r] += x.y * b.y;
+            g[r] += x.z * a.z; u[r] += x.z * b.z;
+            g[r] += x.w * a.w; u[r] += x.w * b.w;
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < rows; ++r) {
+        for (int d = 16; d; d /= 2) {
+            g[r] += __shfl_down_sync(0xffffffffu, g[r], d);
+            u[r] += __shfl_down_sync(0xffffffffu, u[r], d);
+        }
+        if (threadIdx.x == 0)
+            out[r * inner + col] = (g[r] / (1.0f + static_cast<float>(exp(-double(g[r]))))) * u[r];
+    }
+}
+
 void launch_matmul(const float* a, const float* b, float* c, std::size_t m,
                    std::size_t n, std::size_t k) {
     if (m == 1) {
@@ -365,7 +394,8 @@ Tensor expert_mlp_cuda(const Tensor& x, TensorInput gate, TensorInput up, Tensor
     DeviceInput wg(gate), wu(up), wd(down);
     const bool single_token = rows == 1 && hidden == mc26::HIDDEN_SIZE &&
                               inner == mc26::EXPERT_INTERMEDIATE_SIZE;
-    cuda_ops::DeviceBuffer<float> input(x.size()), gated(count), expanded(single_token ? 0 : count);
+    const bool small = rows >= 2 && rows <= 4 && hidden % 4 == 0;
+    cuda_ops::DeviceBuffer<float> input(x.size()), gated(count), expanded(single_token || small ? 0 : count);
     input.upload(x.data());
     if (single_token) {
         constexpr int outputs = 4;
@@ -373,6 +403,16 @@ Tensor expert_mlp_cuda(const Tensor& x, TensorInput gate, TensorInput up, Tensor
             reinterpret_cast<const float4*>(input.get()), reinterpret_cast<const float4*>(wg.get()),
             reinterpret_cast<const float4*>(wu.get()), gated.get(), inner, hidden / 4);
         cuda_ops::check(cudaGetLastError(), "expert gate and up projections");
+    } else if (small) {
+        const auto* x4 = reinterpret_cast<const float4*>(input.get());
+        const auto* g4 = reinterpret_cast<const float4*>(wg.get());
+        const auto* u4 = reinterpret_cast<const float4*>(wu.get());
+        const dim3 block(32, 4);
+        const int grid = (inner + block.y - 1) / block.y;
+        if (rows == 2) small_expert_gate_up<2><<<grid, block>>>(x4, g4, u4, gated.get(), inner, hidden/4);
+        if (rows == 3) small_expert_gate_up<3><<<grid, block>>>(x4, g4, u4, gated.get(), inner, hidden/4);
+        if (rows == 4) small_expert_gate_up<4><<<grid, block>>>(x4, g4, u4, gated.get(), inner, hidden/4);
+        cuda_ops::check(cudaGetLastError(), "small expert gate and up projections");
     } else {
         launch_matmul(input.get(), wg.get(), gated.get(), rows, inner, hidden);
         pointwise_kernel<Pointwise::silu><<<(count + threads - 1) / threads, threads>>>(

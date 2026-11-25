@@ -125,7 +125,9 @@ static void run(const std::string& op, Comparison& verify) {
     }
     if (op == "linear" || op == "mlp" || op == "attention" || op == "moe" || op == "decoder") {
         const ModelLoader loader("/mc/project-data/model.bin");
-        for (std::size_t s : {1, 5, 17}) {
+        const std::vector<std::size_t> lengths = op == "mlp" ?
+            std::vector<std::size_t>{1, 2, 3, 4, 5, 17} : std::vector<std::size_t>{1, 5, 17};
+        for (std::size_t s : lengths) {
             Tensor x = input({s,mc26::HIDDEN_SIZE}, 37), y;
             if (op == "linear")
                 Linear(loader, "model.layers.0.self_attn.q_proj.weight",
