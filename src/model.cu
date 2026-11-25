@@ -1,6 +1,9 @@
 #include "model.h"
 #include "config.h"
 #include "online_env.h"
+#include <deque>
+#include <map>
+#include <mutex>
 #include <mpi.h>
 #include <algorithm>
 #include <charconv>
@@ -183,11 +186,45 @@ void PhiTinyMoEModel::serve_remote(std::size_t steps) const {
     }
 }
 
-void PhiTinyMoEModel::serve_queue(int worker, std::size_t steps, std::size_t limit) const {
+// Drain only arrivals visible through the course API. Idle workers take the
+// highest-priority ready prompts, preserving arrival order within a priority.
+struct PhiTinyMoEModel::ReadyQueue {
+    struct Prompt {
+        std::vector<int> tokens;
+        std::size_t id;
+    };
+    std::map<int, std::deque<Prompt>, std::greater<int>> ready;
+    std::mutex mutex;
+
+    bool take(std::size_t limit, std::vector<std::vector<int>>& inputs, std::vector<std::size_t>& ids) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const std::size_t pending = online_pending_requests();
+        if (pending || ready.empty()) {
+            std::vector<std::vector<int>> arrivals;
+            std::vector<std::size_t> arriving_ids;
+            std::vector<int> priorities;
+            online_dequeue_requests(arrivals, arriving_ids, priorities, std::max(limit, pending));
+            for (std::size_t i = 0; i < arrivals.size(); ++i)
+                ready[priorities[i]].push_back({std::move(arrivals[i]), arriving_ids[i]});
+        }
+        inputs.clear();
+        ids.clear();
+        while (!ready.empty() && ids.size() < limit) {
+            auto first = ready.begin();
+            auto& bucket = first->second;
+            ids.push_back(bucket.front().id);
+            inputs.push_back(std::move(bucket.front().tokens));
+            bucket.pop_front();
+            if (bucket.empty()) ready.erase(first);
+        }
+        return !ids.empty();
+    }
+};
+
+void PhiTinyMoEModel::serve_queue(ReadyQueue& queue, int worker, std::size_t steps, std::size_t limit) const {
     std::vector<std::vector<int>> inputs;
     std::vector<std::size_t> ids;
-    std::vector<int> priorities;
-    while (online_dequeue_requests(inputs, ids, priorities, limit)) {
+    while (queue.take(limit, inputs, ids)) {
         if (worker == 0) {
             decode_batch(std::move(inputs), steps, [&](std::size_t slot, Tensor&& logits, std::vector<int>&& tokens) {
                 submit_result(ids[slot], std::move(logits), std::move(tokens));
@@ -208,11 +245,12 @@ void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
     if (rank != 0) return serve_remote(max_new_tokens);
 
     const auto limit = batch_limit("MC_BATCH_SIZE", 1);
+    ReadyQueue queue;
     std::vector<std::future<void>> dispatchers;
     for (int peer = 1; peer < size; ++peer)
         dispatchers.emplace_back(std::async(std::launch::async, &PhiTinyMoEModel::serve_queue,
-                                            this, peer, max_new_tokens, limit));
-    serve_queue(0, max_new_tokens, limit);
+                                            this, std::ref(queue), peer, max_new_tokens, limit));
+    serve_queue(queue, 0, max_new_tokens, limit);
     for (auto& dispatcher : dispatchers) dispatcher.get();
 }
 

@@ -17,6 +17,7 @@ Use one MPI rank per RTX 3090, two nodes, 1,024 requests, validation on and warm
 | parallel-norm, caps 32/32 | 42 | 430.3 | 0/1,024 | 552.60 |
 | warp-router, caps 32/32 | 42 | 282.9 | 0/1,024 | 623.27 |
 | warp-router, caps 32/32 | 73 | 269.8 | 0/1,024 | 619.13 |
+| priority-v1, caps 32/32 | 42 | 238.9 | 0/1,024 | 646.36 |
 
 **Small-row expert projections.** The original decode trace spent 407 ms in separate gate/up projections for two to four routed tokens. One warp now reads contiguous FP32 gate and up weights for one output channel, shares both weight loads across the routed tokens, reduces the dot products and applies SiLU and multiplication. Under the full workload, seed 42 improved by 12.19%. On one GPU the 32-request seed-73 validation passed with zero mismatches. [Original Nsight evidence](kernel-profile.md)
 
@@ -37,3 +38,5 @@ In the GPU-resident seed-73 Systems trace (job 100025), 16 requests packed 274 p
 **Parallel layer normalization.** The experts-tc Systems trace (job 100037, 286 prefill rows and seven 16-row decode passes) attributed 57.4 of 164.4 ms of decode kernel time to normalization, 55.5 ms to Tensor Core products, and 32.4 ms to the 16-output router projection. Each normalization block now reduces mean and centered variance across warps. Twelve CPU comparisons passed, maximum absolute error `2.63e-6`. At unchanged caps, job 100043 improved full-run latency by 29.5%.
 
 **Batch size and router projection.** Raising both batch caps from 16 to 32 on parallel-norm reduced weighted E2E by 30.5% with zero mismatches. The next change assigns one warp to each router dot product and selects both experts in the same block, retaining quantization and tie handling. At fixed caps of 32/32, seed 42 improved another 34.3%. Both full seeds passed (jobs 100049 and 100051), as did routing, MoE and packed decoder CPU checks. The launcher now defaults to two nodes and caps 32/32.
+
+**Dispatch by priority.** In the warp-router Systems trace (job 100052), 580 packed prefill rows took 80.9 ms, including 51.4 ms of Tensor Core kernels and 7.5 ms of attention. Seven decode passes of 32 rows took 107.7 ms, including 62.2 ms of Tensor Core kernels and 10.9 ms of attention. Since a full batch can occupy a worker for this long, rank 0 now drains arrived requests and dispatches by descending reported priority, FIFO within a priority. Idle workers immediately take available work, and EOS and submission still operate per request. At matched caps on seed 42, weighted E2E fell 15.6% from 282.9 to 238.9 ms (job 100059).
