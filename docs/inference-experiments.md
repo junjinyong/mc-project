@@ -11,7 +11,7 @@
 
 | Observation | Experiment | Course reference |
 | --- | --- | --- |
-| Queue wait dominates even with four independent workers | Test two queued requests per GPU and compare weighted E2E against the measured four-worker baseline. | [Four-GPU measurements and next experiments](request-workers.md#next-experiments) · [Multiple GPUs, p. 25](lecture-notes/2026MC-Fall-Lecture%2019-Multiple%20GPUs.pdf#page=25) |
+| Queue wait dominates even with four independent workers | Compare request admission and GPU-local batch sizes using unprofiled weighted E2E. | [Batch scaling](gpu-batching.md#scaling-on-four-rtx-3090s) · [Four-GPU baseline](request-workers.md#request-distribution) |
 | Many short launches or repeated copies | Use the Nsight Systems timeline to locate gaps. Test kernel fusion or pinned buffers and asynchronous copies where work can overlap. | [TA session 02, p. 11](lecture-notes/2026MC-Fall-TASession-02-CUDA-profiling.pdf#page=11) · [CUDA streams, p. 4](lecture-notes/2026MC-Fall-Lecture%2021-CUDA%20Streams.pdf#page=4) |
 | One GPU kernel dominates | Profile that kernel with `ncu -k`. Examine memory coalescing for bandwidth-bound shapes or test custom Tensor Core code for compute-bound shapes. Revalidate routing and logits. | [Nsight Compute, p. 27](lecture-notes/2026MC-Fall-TASession-02-CUDA-profiling.pdf#page=27) · [Memory accesses, p. 23](lecture-notes/2026MC-Fall-Lecture%2020-Optimizations%20for%20GPUs.pdf#page=23) · [GA102, p. 26](lecture-notes/2026MC-Fall-Lecture%2017-CUDA%20and%20Tensor%20Cores.pdf#page=26) |
 

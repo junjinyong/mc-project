@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Run as a single MPI rank on a Slurm compute node from the repository root.
+: "${SLURM_JOB_ID:?A compute-node allocation is required}"
+work=obj/validation/projections
+run="$work/$SLURM_JOB_ID"
+mkdir -p "$run"
+export TMPDIR="$PWD/$run" MC_BATCH_SIZE=16 MC_PREFILL_BATCH=16
+
+for action in "$@"; do
+    case "$action" in
+        build)
+            cp -R Makefile src include "$work/"
+            patch --batch --fuzz=0 -d "$work" -p1 < docs/validation/projection-ranges.patch
+            make -C "$work" -f Makefile -f - -j6 NVCC="/usr/local/cuda/bin/nvcc -lineinfo" all <<< 'LDFLAGS += -ldl'
+            ;;
+        systems)
+            /usr/local/cuda/bin/nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none \
+                --capture-range=cudaProfilerApi --capture-range-end=stop -o "$run/systems" \
+                "$work/main" -v -n 32 --seed 73 -o "$run/systems.bin"
+            /usr/local/cuda/bin/nsys export --type sqlite -o "$run/systems.sqlite" "$run/systems.nsys-rep"
+            ;;
+        compute)
+            /usr/local/cuda/bin/ncu --profile-from-start off --nvtx --nvtx-include 'counter_sample/' \
+                --clock-control none --cache-control all --section SpeedOfLight --section MemoryWorkloadAnalysis \
+                --section SchedulerStats --section WarpStateStats --section Occupancy --section LaunchStats \
+                -o "$run/compute" "$work/main" -v -n 32 --seed 73 -o "$run/compute.bin"
+            /usr/local/cuda/bin/ncu --import "$run/compute.ncu-rep" --page raw --csv > "$run/counters.csv"
+            ;;
+        *)
+            echo "Usage: $0 build|systems|compute [...]" >&2
+            exit 2
+            ;;
+    esac
+done

@@ -11,7 +11,7 @@ Revision `e031325` adds three cumulative changes to `26b794e`. Each November 25 
 
 The final speedups were 3.35× and 4.25×. Every retained stage produced output files byte-identical to the starting version for both seeds. Maximum absolute logit differences from the course answers remained `9.53674e-5` and `9.91821e-5` respectively.
 
-For a burst workload we built the starting revision separately and ran it and the final binary in the same allocation with seed 73 and 16 requests. Grading E2E fell from **19,883.326 ms to 5,467.939 ms (3.64×)**. Throughput rose from 0.409 to 1.345 requests/s. Both passed with 0/16 mismatches, the same maximum logit difference of `1.44958e-4`, and byte-identical outputs. The evaluator schedules these arrivals over 1.5 s and rank 0 processes them serially, so later requests wait. At the measured throughput, a 1,024-request run on this configuration would take roughly 13 minutes. The partition limit was two minutes. The full grading workload remains unmeasured.
+For a burst workload we built the starting revision separately and ran it and the final binary in the same allocation with seed 73 and 16 requests. Grading E2E fell from **19,883.326 ms to 5,467.939 ms (3.64×)**. Throughput rose from 0.409 to 1.345 requests/s. Both passed with 0/16 mismatches, the same maximum logit difference of `1.44958e-4`, and byte-identical outputs. The evaluator schedules these arrivals over 1.5 s and rank 0 processes them serially, so later requests wait. At the measured throughput, a 1,024-request run on this configuration would take roughly 13 minutes. The partition limit was two minutes. This single-GPU experiment did not run the full grading workload.
 
 ## What changed
 
@@ -68,6 +68,7 @@ Run from the repository root on the login node. Use revision `e031325` for the h
 ```bash
 squeue -p mc
 squeue --me -p mc
+export MC_BATCH_SIZE=1
 srun -p mc -N 1 -n 1 -c 4 --gres=gpu:1 bash -ec 'make -B -j4 && bash docs/validation/check-kernels.sh'
 GPUS_PER_NODE=1 ./run.sh -v -n 1 --seed 42 -o obj/validation/check-42.bin
 GPUS_PER_NODE=1 ./run.sh -v -n 2 --seed 17 -o obj/validation/check-17.bin

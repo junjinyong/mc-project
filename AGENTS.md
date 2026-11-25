@@ -2,11 +2,12 @@
 
 Optimize online Phi-tiny-MoE-instruct inference on the course CPU/GPU cluster. Reply to the user in Korean and write all Markdown in English. The [project specification](docs/2026MC-Fall-Project.pdf) defines the workload and rules. Start with pp. 21–24 for the evaluator and pp. 29–35 for integrity, grading, submission and optimization ideas.
 
-Stage changes from the repository root with `git add .` and use one concise line for each commit message. Lecture PDFs under `docs/lecture-notes/` are local references excluded from Git.
+Commit and push verified project milestones to GitHub as work progresses. Use branches when useful for experiments. Stage changes from the repository root with `git add .` and use one concise line for each commit message. Lecture PDFs under `docs/lecture-notes/` are local references excluded from Git.
 
 ## What earns points
 
 - **Performance (90 points).** Minimize priority-weighted mean latency from scheduled arrival to submission on rank 0, including waiting and communication. For each valid run, `grading E2E = sum(priority × latency) / sum(priority) × (1 + 0.01 × mismatched requests)`. The score uses the reciprocal of the mean across five grader-selected seeds on a log scale.
+- Lead performance updates with the evaluator's unprofiled `Weighted E2E latency` in milliseconds for 1,024 requests. Include the seed, GPU count, batch caps and mismatch count. When mismatches change the grading E2E, report both values. Use throughput and kernel timings as supporting evidence.
 - Run real prefill and decode for every request, up to eight tokens or EOS. Aim for zero mismatches. The evaluator allows at most `floor(N / 200)`, or five for the official 1,024 requests.
 - **Report (10 points).** In `report.pdf`, explain the main optimizations, show performance changes with screenshots, and analyze at least two attempts with little or no gain. Disclose AI assistance and retain experiment evidence, commits or chat logs.
 
@@ -35,6 +36,6 @@ Stage changes from the repository root with `git add .` and use one concise line
 
 ## Handoff
 
-**2026-11-25.** Four independent MPI workers on one node each hold the FP32 model and keep a request's KV cache on one GPU. Single-token expert gate/up projections share a kernel. All 19 GPU test groups and four CPU fallback checks passed. The 16-request seed-73 burst improved from 5,103 to 1,268 ms by enabling four workers. The 128-request seed-17 run passed with 0 mismatches, 10,662 ms grading E2E and 5.62 requests/s. A separate profile attributed 93.5% of weighted latency to time before service. Next, test true GPU-local batching of two queued requests while preserving immediate single-request dispatch. The official 1,024-request workload remains unmeasured. [Four-GPU results and reproduction](docs/request-workers.md) · [Single-GPU history](docs/incremental-decode.md) · [Resident weights](docs/weight-residency.md) · [Historical CUDA checks](docs/cuda-correctness.md) · [CPU profile](docs/cpu-baseline.md)
+**2026-11-25.** Four independent FP32 workers use `MC_BATCH_SIZE=16` and `MC_PREFILL_BATCH=16`. Partial batches start immediately. The default launcher measured 30,000 ms grading E2E for 1,024 requests on seed 42 and 31,686 ms on seed 73, both with zero mismatches. An earlier seed-42 run measured 29,333 ms. The kernel suite passed 20 GPU groups and four CPU fallback checks. In a full batch on one GPU, two- to four-row expert gate/up projections took 407 of 1,056 ms of decode kernel time. A two-row launch reached 11.3% SM throughput and 6.7% DRAM throughput. Next, test a specialized small-row gate/up kernel with both batch caps fixed. [Nsight results and reproduction](docs/kernel-profile.md) · [Batching and grading runs](docs/gpu-batching.md) · [Four-worker baseline](docs/request-workers.md) · [Single-GPU history](docs/incremental-decode.md) · [Resident weights](docs/weight-residency.md) · [CPU profile](docs/cpu-baseline.md)
 
 Maintain this file as the entry point for a new agent. Refresh the handoff after a verified result or decision. Distinguish measurements from hypotheses, remove superseded details, and date historical findings worth keeping. When notes grow, move detailed evidence into English Markdown under `docs/` and link it here. Periodically consolidate those notes and check the links.

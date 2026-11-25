@@ -3,6 +3,9 @@
 #include "online_env.h"
 #include <mpi.h>
 #include <algorithm>
+#include <charconv>
+#include <cstdlib>
+#include <cstring>
 #include <future>
 #include <stdexcept>
 #include <utility>
@@ -29,23 +32,66 @@ void bind_local_gpu() {
     }
 }
 
-// The dispatcher thread owns one worker and retains the evaluator's request ID.
-// The worker returns every logit and the actual number of generated tokens.
-void decode_on_rank(int rank, const std::vector<int>& prompt, std::size_t steps,
-                    Tensor& logits, std::vector<std::vector<int>>& generated) {
-    logits = Tensor({1, steps, mc26::VOCAB_SIZE});
-    generated.resize(1);
-    auto& tokens = generated.front();
-    tokens.resize(steps);
+std::size_t batch_limit(const char* name, std::size_t fallback) {
+    const char* value = std::getenv(name);
+    if (!value) return fallback;
+    std::size_t limit = 0;
+    const char* end = value + std::strlen(value);
+    const auto parsed = std::from_chars(value, end, limit);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !limit)
+        throw std::invalid_argument(std::string(name) + " must be a positive integer");
+    return limit;
+}
+
+// Each message contains consecutive length-prefixed prompts. An empty message stops the worker.
+void send_prompts(int worker, const std::vector<std::vector<int>>& inputs) {
+    std::vector<int> packet;
+    for (const auto& prompt : inputs) {
+        packet.push_back(static_cast<int>(prompt.size()));
+        packet.insert(packet.end(), prompt.begin(), prompt.end());
+    }
+    MPI_Send(packet.data(), static_cast<int>(packet.size()), MPI_INT, worker, prompt_tag, MPI_COMM_WORLD);
+}
+
+std::vector<std::vector<int>> receive_prompts() {
     MPI_Status status;
-    MPI_Sendrecv(prompt.data(), static_cast<int>(prompt.size()), MPI_INT, rank, prompt_tag,
-                 tokens.data(), static_cast<int>(steps), MPI_INT, rank, tokens_tag,
-                 MPI_COMM_WORLD, &status);
+    MPI_Probe(0, prompt_tag, MPI_COMM_WORLD, &status);
     int count;
     MPI_Get_count(&status, MPI_INT, &count);
-    tokens.resize(count);
-    MPI_Recv(logits.data(), static_cast<int>(logits.size()), MPI_FLOAT, rank, logits_tag,
-             MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    std::vector<int> packet(count);
+    MPI_Recv(packet.data(), count, MPI_INT, 0, prompt_tag, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+    std::vector<std::vector<int>> inputs;
+    auto it = packet.cbegin();
+    while (it != packet.cend()) {
+        const int length = *it++;
+        if (length <= 0 || length > packet.cend() - it) throw std::runtime_error("invalid MPI prompt");
+        inputs.emplace_back(it, it + length);
+        it += length;
+    }
+    return inputs;
+}
+
+void submit_result(std::size_t id, Tensor&& logits, std::vector<int>&& tokens) {
+    std::vector<std::vector<int>> generated;
+    generated.emplace_back(std::move(tokens));
+    online_submit_output({id}, std::move(logits), std::move(generated));
+}
+
+// The first integer identifies the batch slot, including when EOS finishes a row early.
+void receive_results(int worker, const std::vector<std::size_t>& ids, std::size_t steps) {
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        std::vector<int> header(steps + 1);
+        MPI_Status status;
+        MPI_Recv(header.data(), static_cast<int>(header.size()), MPI_INT, worker, tokens_tag,
+                 MPI_COMM_WORLD, &status);
+        int count;
+        MPI_Get_count(&status, MPI_INT, &count);
+        const auto id = ids.at(header.front());
+        Tensor logits({1, steps, mc26::VOCAB_SIZE});
+        MPI_Recv(logits.data(), static_cast<int>(logits.size()), MPI_FLOAT, worker, logits_tag,
+                 MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        submit_result(id, std::move(logits), {header.begin() + 1, header.begin() + count});
+    }
 }
 
 std::vector<KVCache> make_request_caches(std::size_t prompt_length, std::size_t max_new_tokens,
@@ -75,60 +121,67 @@ PhiTinyMoEModel::PhiTinyMoEModel(const std::string& model_file) {
     for (std::size_t i = 0; i < mc26::NUM_LAYERS; ++i) layers_.emplace_back(loader, i);
 }
 
-void PhiTinyMoEModel::forward(const std::vector<int>& input_ids, std::vector<KVCache>& caches,
-                              Tensor& logits) const {
-    if (input_ids.empty()) throw std::invalid_argument("empty input");
-    const std::size_t s = input_ids.size();
-    if (s > mc26::MAX_POSITION_EMBEDDINGS) throw std::invalid_argument("sequence is too long");
-    const std::vector<std::size_t> rows(input_ids.begin(), input_ids.end());
-    Tensor hidden = tensor_ops::gather_rows(embeddings_, rows);
+struct PhiTinyMoEModel::Request {
+    std::size_t slot;
+    std::vector<int> input;
+    std::vector<KVCache> caches;
+    Tensor logits;
+    std::vector<int> generated;
+};
+
+Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group) const {
+    std::vector<std::size_t> tokens, last_rows;
+    std::vector<AttentionSpan> spans;
+    for (const auto* request : group) {
+        tokens.insert(tokens.end(), request->input.begin(), request->input.end());
+        last_rows.push_back(tokens.size() - 1);
+        spans.push_back({request->input.size(), nullptr});
+    }
+
+    Tensor hidden = tensor_ops::gather_rows(embeddings_, tokens);
     for (std::size_t i = 0; i < layers_.size(); ++i) {
+        for (std::size_t r = 0; r < group.size(); ++r)
+            spans[r].cache = group[r]->caches.empty() ? nullptr : &group[r]->caches[i];
         Tensor next;
-        layers_[i].forward(hidden, next, caches.empty() ? nullptr : &caches[i]);
+        layers_[i].forward(hidden, next, spans);
         hidden = std::move(next);
     }
-    Tensor normed(hidden.shape());
-    tensor_ops::layer_norm(hidden, final_norm_weight_, final_norm_bias_, mc26::NORM_EPS, normed);
-    Tensor last({1, mc26::HIDDEN_SIZE});
-    std::copy_n(&normed.at(s - 1, 0), mc26::HIDDEN_SIZE, last.data());
-    lm_head_.forward(last, logits);
-    logits.reshape({1, mc26::VOCAB_SIZE});
+    Tensor last({group.size(), mc26::HIDDEN_SIZE});
+    for (std::size_t r = 0; r < group.size(); ++r)
+        std::copy_n(&hidden.at(last_rows[r], 0), mc26::HIDDEN_SIZE, &last.at(r, 0));
+    Tensor normed(last.shape()), logits;
+    tensor_ops::layer_norm(last, final_norm_weight_, final_norm_bias_, mc26::NORM_EPS, normed);
+    lm_head_.forward(normed, logits);
+    return logits;
 }
 
 void PhiTinyMoEModel::serve_remote(std::size_t steps) const {
     for (;;) {
-        MPI_Status status;
-        MPI_Probe(0, prompt_tag, MPI_COMM_WORLD, &status);
-        int count;
-        MPI_Get_count(&status, MPI_INT, &count);
-        std::vector<std::vector<int>> inputs(1);
-        inputs.front().resize(count);
-        MPI_Recv(inputs.front().data(), count, MPI_INT, 0, prompt_tag, MPI_COMM_WORLD,
-                 MPI_STATUS_IGNORE);
-        if (count == 0) return;
-        Tensor logits;
-        std::vector<std::vector<int>> generated;
-        decode_batch(inputs, steps, logits, generated);
-        const auto& tokens = generated.front();
-        MPI_Send(tokens.data(), static_cast<int>(tokens.size()), MPI_INT, 0, tokens_tag, MPI_COMM_WORLD);
-        MPI_Send(logits.data(), static_cast<int>(logits.size()), MPI_FLOAT, 0, logits_tag, MPI_COMM_WORLD);
+        auto inputs = receive_prompts();
+        if (inputs.empty()) return;
+        decode_batch(std::move(inputs), steps, [](std::size_t slot, Tensor&& logits, std::vector<int>&& tokens) {
+            tokens.insert(tokens.begin(), static_cast<int>(slot));
+            MPI_Send(tokens.data(), static_cast<int>(tokens.size()), MPI_INT, 0, tokens_tag, MPI_COMM_WORLD);
+            MPI_Send(logits.data(), static_cast<int>(logits.size()), MPI_FLOAT, 0, logits_tag, MPI_COMM_WORLD);
+        });
     }
 }
 
-void PhiTinyMoEModel::serve_queue(int worker, std::size_t steps) const {
-    std::vector<std::vector<int>> input_ids;
-    std::vector<std::size_t> request_ids;
+void PhiTinyMoEModel::serve_queue(int worker, std::size_t steps, std::size_t limit) const {
+    std::vector<std::vector<int>> inputs;
+    std::vector<std::size_t> ids;
     std::vector<int> priorities;
-
-    while (online_dequeue_requests(input_ids, request_ids, priorities, 1)) {
-        Tensor logits;
-        std::vector<std::vector<int>> generated_ids;
-        if (worker == 0) decode_batch(input_ids, steps, logits, generated_ids);
-        else decode_on_rank(worker, input_ids.front(), steps, logits, generated_ids);
-
-        online_submit_output(request_ids, std::move(logits), std::move(generated_ids));
+    while (online_dequeue_requests(inputs, ids, priorities, limit)) {
+        if (worker == 0) {
+            decode_batch(std::move(inputs), steps, [&](std::size_t slot, Tensor&& logits, std::vector<int>&& tokens) {
+                submit_result(ids[slot], std::move(logits), std::move(tokens));
+            });
+        } else {
+            send_prompts(worker, inputs);
+            receive_results(worker, ids, steps);
+        }
     }
-    if (worker != 0) MPI_Send(nullptr, 0, MPI_INT, worker, prompt_tag, MPI_COMM_WORLD);
+    if (worker != 0) send_prompts(worker, {});
 }
 
 void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
@@ -138,42 +191,52 @@ void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
     MPI_Comm_size(MPI_COMM_WORLD, &size);
     if (rank != 0) return serve_remote(max_new_tokens);
 
-    // One rank-0 thread per remote GPU can block in MPI without delaying local
-    // inference, other submissions or arrivals. All threads drain the same queue.
+    const auto limit = batch_limit("MC_BATCH_SIZE", 1);
     std::vector<std::future<void>> dispatchers;
     for (int peer = 1; peer < size; ++peer)
         dispatchers.emplace_back(std::async(std::launch::async, &PhiTinyMoEModel::serve_queue,
-                                            this, peer, max_new_tokens));
-    serve_queue(0, max_new_tokens);
+                                            this, peer, max_new_tokens, limit));
+    serve_queue(0, max_new_tokens, limit);
     for (auto& dispatcher : dispatchers) dispatcher.get();
 }
 
-void PhiTinyMoEModel::decode_batch(
-    const std::vector<std::vector<int>>& input_ids,
-    std::size_t max_new_tokens,
-    Tensor& logits,
-    std::vector<std::vector<int>>& generated_ids) const {
-    const std::size_t batch = input_ids.size();
-    logits = Tensor({batch, max_new_tokens, mc26::VOCAB_SIZE});
-    generated_ids.assign(batch, {});
+void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
+                                   const Completion& complete) const {
+    const auto prefill_limit = batch_limit("MC_PREFILL_BATCH", 1);
+    std::vector<Request> requests;
+    requests.reserve(inputs.size());
+    for (auto& input : inputs) {
+        auto caches = make_request_caches(input.size(), steps, layers_.size());
+        requests.push_back({requests.size(), std::move(input), std::move(caches),
+                            Tensor({1, steps, mc26::VOCAB_SIZE}), {}});
+    }
 
-    for (std::size_t b = 0; b < batch; ++b) {
-        std::vector<int> tokens = input_ids[b];
-        auto caches = make_request_caches(tokens.size(), max_new_tokens, layers_.size());
-        generated_ids[b].reserve(max_new_tokens);
-
-        for (std::size_t step = 0; step < max_new_tokens; ++step) {
-            Tensor one_logits;
-            forward(tokens, caches, one_logits);
-
-            const int next_token = tensor_ops::argmax(one_logits);
-            std::copy_n(one_logits.data(), mc26::VOCAB_SIZE,
-                        &logits.at(b, step, 0));
-            generated_ids[b].push_back(next_token);
-
-            if (next_token == mc26::EOS_TOKEN_ID) break;
-            if (caches.empty()) tokens.push_back(next_token);
-            else tokens.assign(1, next_token);
+    std::vector<Request*> active;
+    for (auto& request : requests) active.push_back(&request);
+    for (std::size_t step = 0; !active.empty(); ++step) {
+        const auto group_limit = step == 0 ? prefill_limit : active.size();
+        std::vector<Request*> continuing;
+        for (std::size_t first = 0; first < active.size();) {
+            const auto count = std::min(group_limit, active.size() - first);
+            std::vector<Request*> group(active.begin() + first, active.begin() + first + count);
+            Tensor logits = forward_batch(group);
+            for (std::size_t r = 0; r < group.size(); ++r) {
+                auto& req = *group[r];
+                Tensor row({1, mc26::VOCAB_SIZE});
+                std::copy_n(&logits.at(r, 0), row.size(), row.data());
+                const int next = tensor_ops::argmax(row);
+                std::copy_n(row.data(), row.size(), &req.logits.at(0, step, 0));
+                req.generated.push_back(next);
+                if (next == mc26::EOS_TOKEN_ID || step + 1 == steps) {
+                    complete(req.slot, std::move(req.logits), std::move(req.generated));
+                } else {
+                    if (req.caches.empty()) req.input.push_back(next);
+                    else req.input.assign(1, next);
+                    continuing.push_back(&req);
+                }
+            }
+            first += count;
         }
+        active = std::move(continuing);
     }
 }

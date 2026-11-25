@@ -139,6 +139,50 @@ static void run(const std::string& op, Comparison& verify) {
         }
         return;
     }
+    if (op == "packed_decoder") {
+        const ModelLoader loader("/mc/project-data/model.bin");
+        const PhiDecoderLayer layer(loader, 0);
+        constexpr auto h = mc26::HIDDEN_SIZE;
+        const std::array<Tensor, 3> sequence{input({4,h}, 37), input({5,h}, 89), input({3,h}, 53)};
+        const std::vector<std::vector<int>> order{{0,1,2}, {0,1,2}, {2,0}};
+        const std::array<std::size_t,3> prompt{2,4,1};
+        std::array<std::size_t,3> position{};
+#ifdef GPU_CHECK
+        std::array<KVCache,3> caches{KVCache(4), KVCache(5), KVCache(3)};
+#else
+        std::array<Tensor,3> full;
+        for (std::size_t r = 0; r < full.size(); ++r) layer.forward(sequence[r], full[r]);
+#endif
+        for (std::size_t step = 0; step < order.size(); ++step) {
+            std::size_t rows = 0;
+            for (int r : order[step]) rows += step ? 1 : prompt[r];
+            Tensor packed({rows,h});
+            std::size_t dest = 0;
+#ifdef GPU_CHECK
+            std::vector<AttentionSpan> spans;
+#endif
+            for (int r : order[step]) {
+                const auto count = step ? 1 : prompt[r];
+#ifdef GPU_CHECK
+                const auto& source = sequence[r];
+                spans.push_back({count, &caches[r]});
+#else
+                const auto& source = full[r];
+#endif
+                std::copy_n(source.data() + position[r]*h, count*h, packed.data() + dest*h);
+                position[r] += count;
+                dest += count;
+            }
+#ifdef GPU_CHECK
+            Tensor output;
+            layer.forward(packed, output, spans);
+            verify.check(output);
+#else
+            verify.check(packed);
+#endif
+        }
+        return;
+    }
     if (op == "cached_decoder") {
         const ModelLoader loader("/mc/project-data/model.bin");
         const PhiDecoderLayer layer(loader, 0);

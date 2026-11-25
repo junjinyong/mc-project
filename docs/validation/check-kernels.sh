@@ -2,7 +2,7 @@
 # Run on one allocated compute node from the repository root.
 set -euo pipefail
 if (( $# == 0 )); then
-    set -- matmul bias add silu mul norm rope window attention linear mlp route gather combine argmax moe decoder cached_decoder cached_window
+    set -- matmul bias add silu mul norm rope window attention linear mlp route gather combine argmax moe decoder cached_decoder cached_window packed_decoder
 fi
 base=6b7cda2
 work=obj/validation

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "layer.h"
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -12,14 +13,13 @@ public:
     void generate_decode(std::size_t max_new_tokens) const;
 
 private:
-    void serve_queue(int worker, std::size_t steps) const;
+    struct Request;
+    using Completion = std::function<void(std::size_t, Tensor&&, std::vector<int>&&)>;
+    void serve_queue(int worker, std::size_t steps, std::size_t batch_limit) const;
     void serve_remote(std::size_t steps) const;
-    void forward(const std::vector<int>& input_ids, std::vector<KVCache>& caches, Tensor& logits) const;
-
-    void decode_batch(const std::vector<std::vector<int>>& input_ids,
-                      std::size_t max_new_tokens,
-                      Tensor& logits,
-                      std::vector<std::vector<int>>& generated_ids) const;
+    Tensor forward_batch(const std::vector<Request*>& group) const;
+    void decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
+                      const Completion& complete) const;
 
     ModelWeight embeddings_;
     ModelWeight final_norm_weight_, final_norm_bias_;

@@ -1,0 +1,95 @@
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -1,3 +1,7 @@
++#include <cstdio>
++#include <cuda_profiler_api.h>
++#include <nvtx3/nvToolsExt.h>
++int measured_phase = 0;
+ #include "model.h"
+ #include "config.h"
+ #include "online_env.h"
+@@ -203,5 +207,8 @@
+ void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
+                                    const Completion& complete) const {
++    static bool done = false;
++    const bool capture = !done && inputs.size() == 16;
++    if (capture) { done = true; cudaProfilerStart(); }
+     const auto prefill_limit = batch_limit("MC_PREFILL_BATCH", 1);
+     std::vector<Request> requests;
+     requests.reserve(inputs.size());
+@@ -219,7 +226,15 @@
+         for (std::size_t first = 0; first < active.size();) {
+             const auto count = std::min(group_limit, active.size() - first);
+             std::vector<Request*> group(active.begin() + first, active.begin() + first + count);
++            if (capture) {
++                measured_phase = step ? 2 : 1;
++                std::size_t rows = 0;
++                for (const auto* req : group) rows += req->input.size();
++                std::fprintf(stderr, "captured step=%zu rows=%zu requests=%zu\n", step, rows, group.size());
++                nvtxRangePushA(step ? "decode" : "prefill");
++            }
+             Tensor logits = forward_batch(group);
++            if (capture) { nvtxRangePop(); measured_phase = 0; }
+             for (std::size_t r = 0; r < group.size(); ++r) {
+                 auto& req = *group[r];
+                 Tensor row({1, mc26::VOCAB_SIZE});
+@@ -239,4 +254,5 @@
+         }
+         active = std::move(continuing);
+     }
+-}
++    if (capture) cudaProfilerStop();
++}
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -1,3 +1,35 @@
++#include <nvtx3/nvToolsExt.h>
++#include <cstdio>
++#include <cstddef>
++extern int measured_phase;
++namespace {
++struct ProfileProjection {
++    bool active = measured_phase != 0;
++    bool sample = false;
++    ProfileProjection(const char* kind, std::size_t m, std::size_t n, std::size_t k, bool fused = false) {
++        if (!active) return;
++        char name[96];
++        std::snprintf(name, sizeof(name), "%s m%zu n%zu k%zu", kind, m, n, k);
++        nvtxRangePushA(name);
++        static bool seen[3][4]{};
++        int family = -1;
++        if (n == 2048 && k == 4096) family = 0;
++        if (n == 448 && k == 4096 && (measured_phase == 1 || m == 2)) family = 1;
++        if (n == 4096 && k == 448 && (measured_phase == 1 || m == 2)) family = 2;
++        if (fused) family = 3;
++        if (family >= 0 && !seen[measured_phase][family]) {
++            seen[measured_phase][family] = true;
++            sample = true;
++            nvtxRangePushA("counter_sample");
++            std::fprintf(stderr, "sample phase=%d %s\n", measured_phase, name);
++        }
++    }
++    ~ProfileProjection() {
++        if (sample) nvtxRangePop();
++        if (active) nvtxRangePop();
++    }
++};
++}
+ #include "tensor.h"
+ #include "config.h"
+ #include <algorithm>
+@@ -234,5 +266,6 @@
+ void launch_matmul(const float* a, const float* b, float* c, std::size_t m,
+                    std::size_t n, std::size_t k) {
++    ProfileProjection tag("matmul", m, n, k);
+     if (m == 1) {
+         constexpr unsigned outputs = 32;
+         matvec_kernel<<<(n + outputs - 1) / outputs, outputs>>>(a, b, c, n, k);
+@@ -368,6 +401,7 @@
+     cuda_ops::DeviceBuffer<float> input(x.size()), gated(count), expanded(single_token ? 0 : count);
+     input.upload(x.data());
+     if (single_token) {
++        ProfileProjection tag("gate_up", 1, inner, hidden, true);
+         constexpr int outputs = 4;
+         expert_gate_up_kernel<<<(inner + outputs - 1) / outputs, outputs>>>(
+             reinterpret_cast<const float4*>(input.get()), reinterpret_cast<const float4*>(wg.get()),

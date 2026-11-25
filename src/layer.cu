@@ -285,16 +285,45 @@ PhiAttention::PhiAttention(const ModelLoader& loader, std::size_t layer_idx) {
 }
 
 void PhiAttention::forward(const Tensor& x, Tensor& y, KVCache* cache) const {
+    forward(x, y, std::vector<AttentionSpan>{{x.size(0), cache}});
+}
+
+namespace {
+Tensor copy_rows(const Tensor& source, std::size_t first, std::size_t count) {
+    Tensor result({count, source.size(1)});
+    std::copy_n(source.data() + first * source.size(1), result.size(), result.data());
+    return result;
+}
+
+void attend_sequence(Tensor& q, Tensor& k, const Tensor& v, KVCache* cache, Tensor& out) {
+    tensor_ops::apply_rope(q, k, q.size(0), mc26::NUM_ATTENTION_HEADS, mc26::NUM_KV_HEADS,
+                           mc26::HEAD_DIM, mc26::ROPE_THETA, cache ? cache->size() : 0);
+    if (cache) cache->attend(q, k, v, out);
+    else layer_ops::attention_context(q, k, v, out);
+}
+}
+
+void PhiAttention::forward(const Tensor& x, Tensor& y, const std::vector<AttentionSpan>& spans) const {
     const std::size_t s = x.size(0);
     Tensor q, k, v;
     q_proj_.forward(x, q);
     k_proj_.forward(x, k);
     v_proj_.forward(x, v);
-    tensor_ops::apply_rope(q, k, s, mc26::NUM_ATTENTION_HEADS, mc26::NUM_KV_HEADS,
-                           mc26::HEAD_DIM, mc26::ROPE_THETA, cache ? cache->size() : 0);
     Tensor out({s, mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM});
-    if (cache) cache->attend(q, k, v, out);
-    else layer_ops::attention_context(q, k, v, out);
+    if (spans.size() == 1 && spans.front().rows == s) {
+        attend_sequence(q, k, v, spans.front().cache, out);
+    } else {
+        std::size_t first = 0;
+        for (const auto& span : spans) {
+            if (!span.rows || span.rows > s - first) throw std::invalid_argument("attention span");
+            Tensor qs = copy_rows(q, first, span.rows), ks = copy_rows(k, first, span.rows);
+            Tensor vs = copy_rows(v, first, span.rows), context(qs.shape());
+            attend_sequence(qs, ks, vs, span.cache, context);
+            std::copy_n(context.data(), context.size(), out.data() + first * out.size(1));
+            first += span.rows;
+        }
+        if (first != s) throw std::invalid_argument("incomplete attention spans");
+    }
     o_proj_.forward(out, y);
 }
 
@@ -331,9 +360,13 @@ PhiDecoderLayer::PhiDecoderLayer(const ModelLoader& loader, std::size_t layer_id
       attention_(loader, layer_idx), moe_(loader, layer_idx) {}
 
 void PhiDecoderLayer::forward(const Tensor& x, Tensor& y, KVCache* cache) const {
+    forward(x, y, std::vector<AttentionSpan>{{x.size(0), cache}});
+}
+
+void PhiDecoderLayer::forward(const Tensor& x, Tensor& y, const std::vector<AttentionSpan>& spans) const {
     Tensor normed(x.shape()), attn;
     tensor_ops::layer_norm(x, input_norm_weight_, input_norm_bias_, mc26::NORM_EPS, normed);
-    attention_.forward(normed, attn, cache);
+    attention_.forward(normed, attn, spans);
     tensor_ops::add_inplace(attn, x);
     Tensor post(attn.shape()), ff;
     tensor_ops::layer_norm(attn, post_norm_weight_, post_norm_bias_, mc26::NORM_EPS, post);

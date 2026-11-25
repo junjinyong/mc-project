@@ -55,10 +55,17 @@ private:
     std::size_t capacity_, length_ = 0;
 };
 
+// Consecutive token rows belonging to one request in a packed forward pass.
+struct AttentionSpan {
+    std::size_t rows;
+    KVCache* cache;
+};
+
 class PhiAttention {
 public:
     PhiAttention(const ModelLoader& loader, std::size_t layer_idx);
     void forward(const Tensor& x, Tensor& y, KVCache* cache = nullptr) const;
+    void forward(const Tensor& x, Tensor& y, const std::vector<AttentionSpan>& spans) const;
 private:
     Linear q_proj_, k_proj_, v_proj_, o_proj_;
 };
@@ -67,6 +74,7 @@ class PhiDecoderLayer {
 public:
     PhiDecoderLayer(const ModelLoader& loader, std::size_t layer_idx);
     void forward(const Tensor& x, Tensor& y, KVCache* cache = nullptr) const;
+    void forward(const Tensor& x, Tensor& y, const std::vector<AttentionSpan>& spans) const;
 private:
     ModelWeight input_norm_weight_, input_norm_bias_;
     ModelWeight post_norm_weight_, post_norm_bias_;
