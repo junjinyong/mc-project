@@ -3,8 +3,8 @@ set -e
 
 : "${NODES:=1}"
 : "${PARTITION:=mc}"
-: "${GPUS_PER_NODE:=1}"
-: "${RANKS_PER_NODE:=1}"
+: "${GPUS_PER_NODE:=4}"
+: "${RANKS_PER_NODE:=$GPUS_PER_NODE}"
 
 # Host-buffer MPI uses native InfiniBand; TCP data fallback is disabled.
 : "${UCX_TLS:=rc,sm,self}"

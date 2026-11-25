@@ -16,7 +16,7 @@ Stage changes from the repository root with `git add .` and use one concise line
 | --- | --- |
 | `include/tensor.h`, `src/tensor.cu` | Tensor storage and primitive operations |
 | `include/layer.h`, `src/layer.cu` | Attention, expert routing, MLP and decoder layers |
-| `include/model.h`, `src/model.cu` | Model assembly, prefill/decode and online request handling |
+| `include/model.h`, `src/model.cu` | Model assembly, prefill/decode and MPI request workers |
 | `include/model_loader.h`, `src/model_loader.cu` | Weight loading and representation |
 | `run.sh` | Slurm/MPI launcher and reproducible resource defaults |
 
@@ -29,12 +29,12 @@ Stage changes from the repository root with `git add .` and use one concise line
 
 1. Edit and schedule on the login node. Build, run and profile on Slurm compute nodes. Up to two nodes are allowed, each with four RTX 3090s and 100 Gbps networking between nodes.
 2. Check `squeue -p mc` and `squeue --me -p mc` before submitting. Reuse allocations and release them promptly. Space out submissions under pressure and avoid duplicate pending jobs. Invoke `run.sh` from the login node because it requests its own exclusive allocation.
-3. Build with `make` on a compute node. Validate with `./run.sh -n 1 -v --seed 42`. Profile a representative workload, pick one measured bottleneck, and test one change. Use multiple requests to expose queueing. Compare outputs and unprofiled grading E2E with seed, request count, GPU/rank layout and warm-up fixed.
+3. Build with `make` on a compute node. Use `GPUS_PER_NODE=1 ./run.sh -n 1 -v --seed 42` for a kernel check. The launcher defaults to four GPUs and one MPI rank per GPU. Profile a representative workload, pick one measured bottleneck, and test one change. Use multiple requests to expose queueing. Compare outputs and unprofiled grading E2E with seed, request count, GPU/rank layout and warm-up fixed.
 4. Record the hypothesis, change, command, mismatches and timing, including unsuccessful attempts. Re-profile verified improvements before choosing the next change. Check several seeds and the live time limit. [Profiling and course references](docs/inference-experiments.md)
 5. Put the best verified defaults in `run.sh` and reproduce with `./run.sh -v -n 1024`. Submit with `mc-submit` by December 9, 2026 at 08:59:59 AM. There is no grace day.
 
 ## Handoff
 
-**2026-11-25.** Rank 0 serves requests serially on one GPU with resident FP32 weights, expert MLP intermediates and request-local KV caches. After the refactor, all 19 GPU test groups and four CPU fallback checks passed. Outputs matched `e031325` byte for byte on seeds 42, 17 and 73. The 16-request seed-73 burst averaged 5,443.805 ms grading E2E at 1.351 requests/s. Next, compare independent GPU request workers on this burst. The 1,024-request workload remains unmeasured. [Paired timings and reproduction](docs/incremental-decode.md#refactor-regression-check) · [Resident weights](docs/weight-residency.md) · [Historical CUDA checks](docs/cuda-correctness.md) · [CPU profile](docs/cpu-baseline.md)
+**2026-11-25.** Four independent MPI workers on one node each hold the FP32 model and keep a request's KV cache on one GPU. Single-token expert gate/up projections share a kernel. All 19 GPU test groups and four CPU fallback checks passed. The 16-request seed-73 burst improved from 5,103 to 1,268 ms by enabling four workers. The 128-request seed-17 run passed with 0 mismatches, 10,662 ms grading E2E and 5.62 requests/s. A separate profile attributed 93.5% of weighted latency to time before service. Next, test true GPU-local batching of two queued requests while preserving immediate single-request dispatch. The official 1,024-request workload remains unmeasured. [Four-GPU results and reproduction](docs/request-workers.md) · [Single-GPU history](docs/incremental-decode.md) · [Resident weights](docs/weight-residency.md) · [Historical CUDA checks](docs/cuda-correctness.md) · [CPU profile](docs/cpu-baseline.md)
 
 Maintain this file as the entry point for a new agent. Refresh the handoff after a verified result or decision. Distinguish measurements from hypotheses, remove superseded details, and date historical findings worth keeping. When notes grow, move detailed evidence into English Markdown under `docs/` and link it here. Periodically consolidate those notes and check the links.

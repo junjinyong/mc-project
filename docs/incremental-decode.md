@@ -34,6 +34,21 @@ The table summarizes one validated Nsight Systems run per stage for seed 42. Cou
 
 With KV caching, all matrix products took 487.5 ms. After specialization the 2,817 single-row calls took 312.9 ms and the 967 remaining tiled calls took 128.5 ms. The combined matrix-product time fell to 441.4 ms. The final trace still copied 246.8 MB to the GPU and 181.5 MB back during inference.
 
+Splitting that seed-42 trace at each greedy token selection gives 177.5 ms of GPU kernel execution for prefill and 49.2–49.3 ms for each of seven decode steps. Each decode step launched 901 kernels. Grouping single-row products by output width shows that the 4,096→448 expert projections took 151.1 ms across the request, compared with 11.1 ms for the vocabulary projection. These are device execution times from the profiled run. The paired E2E timings below were collected without profiling.
+
+In the same trace, layer normalization took 67.7 ms across 520 launches and the attention kernel took 4.13 ms across 256 launches (0.8% of total kernel time). The latter covers the score, softmax and value computation. Projection kernels and host transfers are counted separately. Recheck this split for longer prompts and GPU-local batches before investing in tiled attention. [Attention kernel](../src/layer.cu)
+
+### FP32 roofline estimate for seed 42
+
+The trace contains an 18-token prefill and seven single-token decode passes. Count Q/K/V/O, router, active expert and vocabulary projection weights once per matrix call, with four bytes per weight and two FLOPs per multiply-add. The prefill grouped tokens into 384 nonempty expert calls across 32 layers. Each decode pass used 64. The ideal times use the RTX 3090 FE peaks of 35.6 TFLOP/s for ordinary FP32 and 936 GB/s for device memory. [Hardware specifications, table 9](https://www.nvidia.com/content/PDF/nvidia-ampere-ga-102-gpu-architecture-whitepaper-v2.pdf)
+
+| Matrix work | FLOPs | Modeled weight reads | Ideal compute | Ideal weight reads | Measured matrix kernel time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prefill | 37.18 GFLOP | 11.67 GB | 1.04 ms | 12.47 ms | 164.8 ms |
+| Each decode pass | 2.31 GFLOP | 4.63 GB | 0.065 ms | 4.94 ms | 39.5 ms |
+
+Across the request, weight streaming alone would take 47.1 ms at peak under this model. The estimate omits cache effects, activations, other operators, launches, transfers and queue wait. The 4,096→448 single-row projection launched 14 one-warp blocks per call on an 82-SM GPU. Its 1,126 calls averaged 134.2 µs for 7.34 MB of logical weights each (54.7 GB/s effective). A focused experiment can compare the existing kernel with independent projections grouped into one grid, preserving the FP32 accumulation order. Measure DRAM traffic and active warps to distinguish memory access costs from insufficient parallel work.
+
 ## Refactor regression check
 
 On November 25, 2026, we built `e031325` separately and compared it with the refactor on one RTX 3090. Both versions in each pair used the same allocation, seed and launcher settings. Each pair passed course validation with zero mismatches and byte-identical output files.
@@ -48,15 +63,15 @@ Seed 42 shows arithmetic means with alternating execution order. Individual runs
 
 ## Reproduction
 
-Run from the repository root on the login node. Use revision `e031325` for the historical checkpoint above or the current tree to validate current sources. The script builds on a compute node and compares to the frozen CPU starter. The launcher allocates its own node. Historical logs and traces under `obj/validation/` use the prefixes `mlp1`, `kv2` and `ordered3`.
+Run from the repository root on the login node. Use revision `e031325` for the historical checkpoint above or the current tree to validate current sources. The script builds on a compute node and compares to the frozen CPU starter. The launcher allocates its own node. Set the GPU count explicitly to reproduce this single-GPU experiment. Historical logs and traces under `obj/validation/` use the prefixes `mlp1`, `kv2` and `ordered3`.
 
 ```bash
 squeue -p mc
 squeue --me -p mc
 srun -p mc -N 1 -n 1 -c 4 --gres=gpu:1 bash -ec 'make -B -j4 && bash docs/validation/check-kernels.sh'
-./run.sh -v -n 1 --seed 42 -o obj/validation/check-42.bin
-./run.sh -v -n 2 --seed 17 -o obj/validation/check-17.bin
-./run.sh -v -n 16 --seed 73 -o obj/validation/check-73.bin
+GPUS_PER_NODE=1 ./run.sh -v -n 1 --seed 42 -o obj/validation/check-42.bin
+GPUS_PER_NODE=1 ./run.sh -v -n 2 --seed 17 -o obj/validation/check-17.bin
+GPUS_PER_NODE=1 ./run.sh -v -n 16 --seed 73 -o obj/validation/check-73.bin
 ```
 
 After the suite, reproduce the additional CPU window check with `srun -p mc -N 1 -n 1 -c 4 env CUDA_VISIBLE_DEVICES="" obj/validation/gpu-check compare-cpu window`.

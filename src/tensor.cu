@@ -211,6 +211,26 @@ __global__ void matvec_kernel(const float* x, const float* weights, float* out,
     out[row] = sum;
 }
 
+// For a single token the gate and up branches read the same input. Small blocks
+// spread the narrow expert projection across SMs while keeping each dot in order.
+__global__ void expert_gate_up_kernel(const float4* input, const float4* gate,
+                                      const float4* up, float* out, int inner, int vectors) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= inner) return;
+    gate += row * vectors;
+    up += row * vectors;
+    float g = 0, u = 0;
+    #pragma unroll 4
+    for (int i = 0; i < vectors; ++i) {
+        const float4 x = input[i], a = gate[i], b = up[i];
+        g += x.x * a.x; u += x.x * b.x;
+        g += x.y * a.y; u += x.y * b.y;
+        g += x.z * a.z; u += x.z * b.z;
+        g += x.w * a.w; u += x.w * b.w;
+    }
+    out[row] = (g / (1.0f + static_cast<float>(exp(-static_cast<double>(g))))) * u;
+}
+
 void launch_matmul(const float* a, const float* b, float* c, std::size_t m,
                    std::size_t n, std::size_t k) {
     if (m == 1) {
@@ -343,16 +363,26 @@ Tensor expert_mlp_cuda(const Tensor& x, TensorInput gate, TensorInput up, Tensor
     if (!x.size()) return result;
     const std::size_t rows = x.size() / hidden, count = rows * inner;
     DeviceInput wg(gate), wu(up), wd(down);
-    cuda_ops::DeviceBuffer<float> input(x.size()), gated(count), expanded(count);
+    const bool single_token = rows == 1 && hidden == mc26::HIDDEN_SIZE &&
+                              inner == mc26::EXPERT_INTERMEDIATE_SIZE;
+    cuda_ops::DeviceBuffer<float> input(x.size()), gated(count), expanded(single_token ? 0 : count);
     input.upload(x.data());
-    launch_matmul(input.get(), wg.get(), gated.get(), rows, inner, hidden);
-    pointwise_kernel<Pointwise::silu><<<(count + threads - 1) / threads, threads>>>(
-        gated.get(), nullptr, gated.get(), count, 0);
-    cuda_ops::check(cudaGetLastError(), "expert SiLU");
-    launch_matmul(input.get(), wu.get(), expanded.get(), rows, inner, hidden);
-    pointwise_kernel<Pointwise::mul><<<(count + threads - 1) / threads, threads>>>(
-        gated.get(), expanded.get(), gated.get(), count, count);
-    cuda_ops::check(cudaGetLastError(), "expert gate multiplication");
+    if (single_token) {
+        constexpr int outputs = 4;
+        expert_gate_up_kernel<<<(inner + outputs - 1) / outputs, outputs>>>(
+            reinterpret_cast<const float4*>(input.get()), reinterpret_cast<const float4*>(wg.get()),
+            reinterpret_cast<const float4*>(wu.get()), gated.get(), inner, hidden / 4);
+        cuda_ops::check(cudaGetLastError(), "expert gate and up projections");
+    } else {
+        launch_matmul(input.get(), wg.get(), gated.get(), rows, inner, hidden);
+        pointwise_kernel<Pointwise::silu><<<(count + threads - 1) / threads, threads>>>(
+            gated.get(), nullptr, gated.get(), count, 0);
+        cuda_ops::check(cudaGetLastError(), "expert SiLU");
+        launch_matmul(input.get(), wu.get(), expanded.get(), rows, inner, hidden);
+        pointwise_kernel<Pointwise::mul><<<(count + threads - 1) / threads, threads>>>(
+            gated.get(), expanded.get(), gated.get(), count, count);
+        cuda_ops::check(cudaGetLastError(), "expert gate multiplication");
+    }
     launch_matmul(gated.get(), wd.get(), input.get(), rows, hidden, inner);
     input.download(result.data());
     return result;

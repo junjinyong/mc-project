@@ -12,6 +12,8 @@ public:
     void generate_decode(std::size_t max_new_tokens) const;
 
 private:
+    void serve_queue(int worker, std::size_t steps) const;
+    void serve_remote(std::size_t steps) const;
     void forward(const std::vector<int>& input_ids, std::vector<KVCache>& caches, Tensor& logits) const;
 
     void decode_batch(const std::vector<std::vector<int>>& input_ids,
