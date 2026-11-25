@@ -1,11 +1,11 @@
 #!/bin/bash
 set -e
 
-: "${NODES:=1}"
+: "${NODES:=2}"
 : "${PARTITION:=mc}"
 : "${GPUS_PER_NODE:=4}"
 : "${RANKS_PER_NODE:=$GPUS_PER_NODE}"
-: "${MC_BATCH_SIZE:=16}"
+: "${MC_BATCH_SIZE:=32}"
 : "${MC_PREFILL_BATCH:=$MC_BATCH_SIZE}"
 export MC_BATCH_SIZE MC_PREFILL_BATCH
 

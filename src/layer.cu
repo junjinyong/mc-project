@@ -211,6 +211,29 @@ __global__ void route_kernel(const float* logits, int* experts, std::size_t rows
     if (row < rows) select_two(logits + row * mc26::NUM_EXPERTS, experts + row * 2);
 }
 
+// One warp per expert dot product. Each block selects the two experts for a
+// token using the same quantization and tie handling as the CPU router.
+__global__ void project_and_route(const float* x, const float* weight, int* selected) {
+    constexpr int width = mc26::HIDDEN_SIZE;
+    const int lane = threadIdx.x, expert = threadIdx.y;
+    const float4* input = reinterpret_cast<const float4*>(x + blockIdx.x*width);
+    const float4* coeff = reinterpret_cast<const float4*>(weight + expert*width);
+    float sum = 0.0f;
+    for (int j = lane; j < width/4; j += warpSize) {
+        const float4 a = input[j], b = coeff[j];
+        sum += a.x*b.x;
+        sum += a.y*b.y;
+        sum += a.z*b.z;
+        sum += a.w*b.w;
+    }
+    for (int offset = 16; offset; offset /= 2)
+        sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    __shared__ float scores[mc26::NUM_EXPERTS];
+    if (!lane) scores[expert] = sum;
+    __syncthreads();
+    if (!lane && !expert) select_two(scores, selected + 2*blockIdx.x);
+}
+
 __global__ void combine_kernel(const float* packed, const std::size_t* slots, float* out,
                                std::size_t count, std::size_t width) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -317,13 +340,13 @@ struct PhiMoE::DeviceWeights {
     std::array<PackedMatrix, 3 * mc26::NUM_EXPERTS> packed;
     cuda_ops::DeviceBuffer<PackedExperts> table{1};
     int device;
-    void project(const float* input, const float* logits, float* output, std::size_t rows) const {
+    void project(const float* input, const float* router, float* output, std::size_t rows) const {
         const int choices = 2 * rows;
         const int capacity = std::min(choices, int(mc26::NUM_EXPERTS) + choices / routed_rows);
         cuda_ops::DeviceBuffer<int> selected(choices), count(1);
         cuda_ops::DeviceBuffer<ExpertTile> jobs(capacity);
         cuda_ops::DeviceBuffer<float> slots(choices * mc26::HIDDEN_SIZE);
-        route_kernel<<<(rows + 127)/128,128>>>(logits, selected.get(), rows);
+        project_and_route<<<rows,dim3(32,mc26::NUM_EXPERTS)>>>(input, router, selected.get());
         make_routed_tiles<<<1,dim3(32,mc26::NUM_EXPERTS)>>>(selected.get(), choices, jobs.get(), count.get());
         tensor_ops::project_experts(jobs.get(), count.get(), capacity, table.get(), input, slots.get());
         const auto elements = rows * mc26::HIDDEN_SIZE;
@@ -360,9 +383,7 @@ PhiMoE::PhiMoE(const ModelLoader& loader, std::size_t layer_idx) {
 }
 
 void PhiMoE::forward_device(const float* x, float* y, std::size_t rows) const {
-    cuda_ops::DeviceBuffer<float> logits(rows * mc26::NUM_EXPERTS);
-    tensor_ops::project_device(x, gate_, nullptr, logits.get(), rows);
-    device_weights_->project(x, logits.get(), y, rows);
+    device_weights_->project(x, TensorInput(gate_).device_data, y, rows);
 }
 
 void PhiMoE::forward(const Tensor& x, Tensor& y) const {

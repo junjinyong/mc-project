@@ -12,7 +12,7 @@
  void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
                                     const Completion& complete) const {
 +    static bool done = false;
-+    const bool capture = !done && inputs.size() == 16;
++    const bool capture = !done && inputs.size() == batch_limit("MC_BATCH_SIZE", 16);
 +    if (capture) { done = true; cudaProfilerStart(); }
      const auto prefill_limit = batch_limit("MC_PREFILL_BATCH", 1);
      std::vector<Request> requests;

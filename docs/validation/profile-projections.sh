@@ -6,7 +6,8 @@ set -euo pipefail
 work=obj/validation/projections
 run="$work/$SLURM_JOB_ID"
 mkdir -p "$run"
-export TMPDIR="$PWD/$run" MC_BATCH_SIZE=16 MC_PREFILL_BATCH=16
+export TMPDIR="$PWD/$run"
+export MC_BATCH_SIZE=${MC_BATCH_SIZE:-16} MC_PREFILL_BATCH=${MC_PREFILL_BATCH:-${MC_BATCH_SIZE:-16}}
 
 output=$(mktemp "$run/evaluator-XXXXXX.bin")
 trap 'rm -f -- "$output"' EXIT
