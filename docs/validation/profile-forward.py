@@ -1,21 +1,27 @@
-"""Annotate the first full prefill and decode batch in a profiling source copy."""
+"""Annotate a chosen full batch in a profiling source copy (default: first)."""
+import argparse
 from pathlib import Path
 import re
-import sys
 
-source = Path(sys.argv[1])
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("source", type=Path)
+parser.add_argument("--full-batch", type=int, default=1)
+args = parser.parse_args()
+if args.full_batch < 1:
+    parser.error("--full-batch must be positive")
+source = args.source
 code = source.read_text()
 marker = "    const auto prefill_limit = batch_limit("
 if code.count(marker) != 1:
     raise ValueError("expected one decode_batch prefill limit")
-code = code.replace(marker, '''    static bool seen = false;
-    const bool capture = !seen && inputs.size() == batch_limit("MC_BATCH_SIZE", 16);
-    if (capture) { seen = true; cudaProfilerStart(); }
+code = code.replace(marker, '''    static unsigned full_batches = 0;
+    const bool capture = inputs.size() == batch_limit("MC_BATCH_SIZE", 16) && ++full_batches == ORDINAL;
+    if (capture) cudaProfilerStart();
     struct Capture {
         bool active;
         ~Capture() { if (active) cudaProfilerStop(); }
     } capture_scope{capture};
-''' + marker)
+'''.replace('ORDINAL', str(args.full_batch)) + marker)
 call = re.compile(r"^            Tensor logits = forward_batch\(group(?:, sampled)?\);$", re.MULTILINE)
 if len(call.findall(code)) != 1:
     raise ValueError("expected one batched forward call")

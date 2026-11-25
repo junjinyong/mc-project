@@ -1,0 +1,134 @@
+--- a/include/model.h
++++ b/include/model.h
+@@ -8,6 +8,8 @@
+ class PhiTinyMoEModel {
+ public:
+     explicit PhiTinyMoEModel(const std::string& model_file);
++
++    ~PhiTinyMoEModel();
+
+     // Called on every MPI rank. Join student threads before returning.
+     void generate_decode(std::size_t max_new_tokens) const;
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -1,4 +1,5 @@
+ #include "model.h"
++#include "worker-trace.h"
+ #include "config.h"
+ #include "online_env.h"
+ #include <array>
+@@ -78,6 +79,7 @@
+ void submit_result(std::size_t id, Tensor&& logits, std::vector<int>&& tokens) {
+     std::vector<std::vector<int>> generated;
+     generated.emplace_back(std::move(tokens));
++    trace::mark("submit", id);
+     online_submit_output({id}, std::move(logits), std::move(generated));
+ }
+
+@@ -123,6 +125,7 @@
+ }
+
+ PhiTinyMoEModel::PhiTinyMoEModel(const std::string& model_file) {
++    trace::setup();
+     bind_local_gpu();
+     const ModelLoader loader(model_file);
+
+@@ -133,6 +136,8 @@
+     layers_.reserve(mc26::NUM_LAYERS);
+     for (std::size_t i = 0; i < mc26::NUM_LAYERS; ++i) layers_.emplace_back(loader, i);
+ }
++
++PhiTinyMoEModel::~PhiTinyMoEModel() { trace::finish(); }
+
+ namespace {
+ // The graph contains decoder kernels only. A timed forward supplies fresh
+@@ -240,8 +245,10 @@
+         lm_head_.forward_device(norm.get(), output.get(), group.size());
+         cuda_ops::DeviceBuffer<int> sampled(group.size());
+         tensor_ops::argmax_device(output.get(), mc26::VOCAB_SIZE, sampled.get(), group.size());
++        trace::mark("download_begin");
+         output.download(logits.data());
+         sampled.download(next.data());
++        trace::mark("download_end");
+         return logits;
+     }
+     Tensor hidden = tensor_ops::gather_rows(embeddings_, tokens);
+@@ -269,6 +276,8 @@
+     for (;;) {
+         auto inputs = receive_prompts();
+         if (inputs.empty()) return;
++        trace::worker = trace::rank;
++        ++trace::batch;
+         // Keep each send buffer alive until its transfer completes. This lets
+         // later completions enter MPI while earlier logits are still in flight.
+         std::vector<Tensor> logits(inputs.size());
+@@ -285,6 +294,7 @@
+                       logits_tag, MPI_COMM_WORLD, &pending[2*slot+1]);
+         });
+         MPI_Waitall(static_cast<int>(pending.size()), pending.data(), MPI_STATUSES_IGNORE);
++        trace::mark("sent");
+     }
+ }
+
+@@ -303,11 +313,15 @@
+     bool take(std::size_t limit, std::vector<std::vector<int>>& inputs, std::vector<std::size_t>& ids) {
+         std::lock_guard<std::mutex> lock(mutex);
+         const std::size_t pending = online_pending_requests();
++        trace::mark("poll", pending);
+         if (pending || ready.empty()) {
+             std::vector<std::vector<int>> arrivals;
+             std::vector<std::size_t> arriving_ids;
+             std::vector<int> priorities;
+             online_dequeue_requests(arrivals, arriving_ids, priorities, std::max(limit, pending));
++            const auto sampled_at = trace::now();
++            for (std::size_t i = 0; i < arrivals.size(); ++i)
++                trace::at(sampled_at, "dequeue", arriving_ids[i], priorities[i], arrivals[i].size());
+             for (std::size_t i = 0; i < arrivals.size(); ++i)
+                 ready[{-priorities[i], arrivals[i].size()}].push_back({std::move(arrivals[i]), arriving_ids[i]});
+         }
+@@ -321,6 +335,12 @@
+             bucket.pop_front();
+             if (bucket.empty()) ready.erase(first);
+         }
++        if (!ids.empty()) {
++            ++trace::batch;
++            const auto sampled_at = trace::now();
++            for (std::size_t slot = 0; slot < ids.size(); ++slot)
++                trace::at(sampled_at, "assign", ids[slot], slot);
++        }
+         return !ids.empty();
+     }
+ };
+@@ -328,6 +348,7 @@
+ void PhiTinyMoEModel::serve_queue(ReadyQueue& queue, int worker, std::size_t steps, std::size_t limit) const {
+     std::vector<std::vector<int>> inputs;
+     std::vector<std::size_t> ids;
++    trace::worker = worker;
+     while (queue.take(limit, inputs, ids)) {
+         if (worker == 0) {
+             decode_batch(std::move(inputs), steps, [&](std::size_t slot, Tensor&& logits, std::vector<int>&& tokens) {
+@@ -361,6 +382,7 @@
+
+ void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
+                                    const Completion& complete) const {
++    trace::mark("begin", inputs.size());
+     const auto prefill_limit = batch_limit("MC_PREFILL_BATCH", 1);
+     std::vector<Request> requests;
+     requests.reserve(inputs.size());
+@@ -379,13 +401,16 @@
+             const auto count = std::min(group_limit, active.size() - first);
+             std::vector<Request*> group(active.begin() + first, active.begin() + first + count);
+             std::vector<int> sampled;
++            trace::mark("forward_begin", step, count);
+             Tensor logits = forward_batch(group, sampled);
++            trace::mark("forward_end", step, count);
+             for (std::size_t r = 0; r < group.size(); ++r) {
+                 auto& req = *group[r];
+                 const int next = sampled[r];
+                 std::copy_n(&logits.at(r, 0), mc26::VOCAB_SIZE, &req.logits.at(0, step, 0));
+                 req.generated.push_back(next);
+                 if (next == mc26::EOS_TOKEN_ID || step + 1 == steps) {
++                    trace::mark("complete", req.slot, step);
+                     complete(req.slot, std::move(req.logits), std::move(req.generated));
+                 } else {
+                     if (req.caches.empty()) req.input.push_back(next);
