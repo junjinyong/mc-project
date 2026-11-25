@@ -1,0 +1,100 @@
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -193,6 +193,50 @@
+ };
+ thread_local DecodeGraphs* DecodeGraphs::current = nullptr;
+
++struct CopyPrefix {
++    CacheRow from, to;
++    int length;
++};
++
++__global__ void copy_prefix_rows(const CopyPrefix* list) {
++    const auto& copy = list[blockIdx.y];
++    if (int(blockIdx.x) >= copy.length) return;
++    constexpr int width = mc26::HEAD_DIM * mc26::NUM_KV_HEADS;
++    for (int col = threadIdx.x; col < width; col += blockDim.x) {
++        const auto i = blockIdx.x * width + col;
++        copy.to.keys[i] = copy.from.keys[i];
++        copy.to.values[i] = copy.from.values[i];
++    }
++}
++
++// Scope and buffers belong to one timed inference invocation on this worker.
++struct PrefixHistory {
++    struct Entry { std::vector<int> tokens; std::vector<KVCache> caches; };
++    std::deque<Entry> entries;
++    static thread_local PrefixHistory* current;
++    PrefixHistory() { current = this; }
++    ~PrefixHistory() { current = nullptr; }
++    unsigned long seen = 0, reused = 0;
++    void restore(std::vector<int>& tokens, std::vector<KVCache>& caches, std::vector<CopyPrefix>& copies) {
++        if (tokens.size() > 32 || caches.empty()) return;
++        seen += tokens.size();
++        std::size_t best = 0;
++        Entry* source = nullptr;
++        for (auto& e : entries) {
++            const auto limit = std::min(tokens.size()-1, e.tokens.size());
++            std::size_t i = 0;
++            while (i < limit && e.tokens[i] == tokens[i]) ++i;
++            if (i > best) { best = i; source = &e; }
++        }
++        if (!source) return;
++        for (std::size_t l=0; l<caches.size(); ++l)
++            copies.push_back({source->caches[l].append_device(0), caches[l].append_device(best), int(best)});
++        tokens.erase(tokens.begin(), tokens.begin()+best);
++        reused += best;
++    }
++};
++thread_local PrefixHistory* PrefixHistory::current = nullptr;
++
+ }
+
+ struct PhiTinyMoEModel::Request {
+@@ -348,6 +392,12 @@
+     MPI_Comm_size(MPI_COMM_WORLD, &size);
+     const auto limit = batch_limit("MC_BATCH_SIZE", 1);
+     DecodeGraphs graphs(limit);
++    PrefixHistory history;
++    struct Statistics {
++        PrefixHistory& h;
++        int rank;
++        ~Statistics() { if (std::getenv("MC_PREFIX_STATS")) std::fprintf(stderr,"prefix %d %lu %lu\n",rank,h.reused,h.seen); }
++    } stats{history,rank};
+     if (rank != 0) return serve_remote(max_new_tokens);
+
+     ReadyQueue queue;
+@@ -364,12 +414,22 @@
+     const auto prefill_limit = batch_limit("MC_PREFILL_BATCH", 1);
+     std::vector<Request> requests;
+     requests.reserve(inputs.size());
++    auto& history = *PrefixHistory::current;
++    const auto prompts = inputs;
++    std::vector<CopyPrefix> copies;
+     for (auto& input : inputs) {
+         auto caches = make_request_caches(input.size(), steps, layers_.size());
++        history.restore(input, caches, copies);
+         requests.push_back({requests.size(), std::move(input), std::move(caches),
+                             Tensor({1, steps, mc26::VOCAB_SIZE}), {}});
+     }
+
++    if (!copies.empty()) {
++        cuda_ops::DeviceBuffer<CopyPrefix> meta(copies.size());
++        meta.upload(copies.data());
++        copy_prefix_rows<<<dim3(32,copies.size()),256>>>(meta.get());
++        cuda_ops::check(cudaGetLastError(),"restore exact prefix");
++    }
+     std::vector<Request*> active;
+     for (auto& request : requests) active.push_back(&request);
+     for (std::size_t step = 0; !active.empty(); ++step) {
+@@ -397,4 +457,9 @@
+         }
+         active = std::move(continuing);
+     }
+-}
++    for (auto& req : requests) {
++        if (prompts[req.slot].size()>32 || req.caches.empty()) continue;
++        if (history.entries.size() == 64) history.entries.pop_front();
++        history.entries.push_back({prompts[req.slot],std::move(req.caches)});
++    }
++}

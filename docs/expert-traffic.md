@@ -33,7 +33,7 @@ In job 100414, all eight ranks together recorded **987 decode forwards and 7,168
 
 The table shows selected sizes. Each active expert occupied exactly one tile at all observed sizes. Smaller batches shared each expert's weights across fewer tokens, increasing the weight footprint per token. Their actual DRAM traffic requires separate counter samples. The [batch-cap experiment](worker-profile.md#is-cap-16-too-large) measured the scheduling trade-off in weighted E2E.
 
-**Next profile.** Dense projections accounted for 15.56 ms in prefill and 16.43 ms across seven decode passes in the earlier Systems capture. Identify the most expensive dense shapes by total GPU time in each phase, then measure their DRAM traffic and Tensor Core utilization. Preserve the current kernel and caps as the control.
+The [subsequent dense shape profile and candidate comparisons](optimization-discovery.md) measured Q/O traffic in both phases and selected worker-local prefix KV reuse for the next implementation experiment.
 
 ## Reproduction
 

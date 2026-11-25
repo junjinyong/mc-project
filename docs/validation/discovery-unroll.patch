@@ -1,0 +1,66 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -734,6 +734,51 @@
+                             total,16,wmma::mem_row_major);
+ }
+
++__global__ void dense_prefill_eight(const __half* input, const __half* weight, float* partial,
++                                       int nt, int kt, int mt, const ExpertTile* jobs,
++                                       const int* count, const PackedExperts* experts) {
++    constexpr auto mode = Projection::dense;
++    const int tile_n = blockIdx.x * 4 + threadIdx.x/32;
++    if (tile_n >= nt) return;
++    const int tile_m = blockIdx.y;
++    int weight_tile = tile_n;
++    if constexpr (mode != Projection::dense) {
++        if (tile_m >= *count) return;
++        const int e = jobs[tile_m].expert;
++        if constexpr (mode == Projection::expert_gate_up) {
++            weight = static_cast<const __half*>(tile_n < nt/2 ? experts->gate[e].data : experts->up[e].data);
++            weight_tile = tile_n % (nt/2);
++        } else {
++            weight = static_cast<const __half*>(experts->down[e].data);
++        }
++    }
++    const int first = blockIdx.z * kt / gridDim.z, end = (blockIdx.z + 1) * kt / gridDim.z;
++    using Acc = wmma::fragment<wmma::accumulator,16,16,16,float>;
++    Acc total;
++    wmma::fill_fragment(total, 0.0f);
++    for (int chunk = first; chunk < end; chunk += 8) {
++        Acc high, low;
++        wmma::fill_fragment(high,0.0f);
++        wmma::fill_fragment(low,0.0f);
++        #pragma unroll
++        for (int offset=0; offset<8; ++offset) {
++            const int p = chunk + offset;
++            wmma::fragment<wmma::matrix_a,16,16,16,__half,wmma::row_major> a, residual;
++            wmma::fragment<wmma::matrix_b,16,16,16,__half,wmma::col_major> b;
++            const __half* x = input + (tile_m*kt + p)*512;
++            wmma::load_matrix_sync(a, x, 16);
++            wmma::load_matrix_sync(residual, x+256, 16);
++            wmma::load_matrix_sync(b, weight + (weight_tile*kt+p)*256, 16);
++            wmma::mma_sync(high,a,b,high);
++            wmma::mma_sync(low,residual,b,low);
++        }
++        #pragma unroll
++        for (int i=0; i<total.num_elements; ++i) total.x[i] += high.x[i] + low.x[i];
++    }
++    wmma::store_matrix_sync(partial+((blockIdx.z*mt+tile_m)*nt+tile_n)*256,
++                            total,16,wmma::mem_row_major);
++}
++
+ __global__ void finish_projection(const float* partial, const float* bias, float* output,
+                                   int m, int n, int mt, int splits, float inverse_scale) {
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+@@ -777,7 +822,10 @@
+     cuda_ops::DeviceBuffer<__half> input(std::size_t(mt)*kt*512);
+     cuda_ops::DeviceBuffer<float> partial(std::size_t(splits)*mt*nt*256);
+     pack_activation_tiles<<<(mt*16*k+255)/256,256,0,cuda_ops::forward_stream()>>>(x,input.get(),rows,k);
+-    tensor_core_projection<Projection::dense><<<dim3((nt+3)/4,mt,splits),128,0,cuda_ops::forward_stream()>>>(input.get(),storage_->weight.get(),partial.get(),nt,kt,mt,nullptr,nullptr,nullptr);
++    if (rows > 32 && (n == 2048 || n == 4096) && kt % (8*splits) == 0)
++        dense_prefill_eight<<<dim3((nt+3)/4,mt,splits),128,0,cuda_ops::forward_stream()>>>(input.get(),storage_->weight.get(),partial.get(),nt,kt,mt,nullptr,nullptr,nullptr);
++    else
++        tensor_core_projection<Projection::dense><<<dim3((nt+3)/4,mt,splits),128,0,cuda_ops::forward_stream()>>>(input.get(),storage_->weight.get(),partial.get(),nt,kt,mt,nullptr,nullptr,nullptr);
+     finish_projection<<<(rows*n+255)/256,256,0,cuda_ops::forward_stream()>>>(partial.get(),bias,y,rows,n,mt,splits,storage_->inverse_scale);
+     cuda_ops::check(cudaGetLastError(), "tensor core projection");
+     return true;
