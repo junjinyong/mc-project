@@ -22,13 +22,18 @@ PhiTinyMoEModel::PhiTinyMoEModel(const std::string& model_file)
     for (std::size_t i = 0; i < mc26::NUM_LAYERS; ++i) layers_.emplace_back(loader_, i);
 }
 
-void PhiTinyMoEModel::forward(const std::vector<int>& input_ids, Tensor& logits) const {
+void PhiTinyMoEModel::forward(const std::vector<int>& input_ids, std::vector<KVCache>& caches,
+                              Tensor& logits) const {
     if (input_ids.empty()) throw std::invalid_argument("empty input");
     const std::size_t s = input_ids.size();
     if (s > mc26::MAX_POSITION_EMBEDDINGS) throw std::invalid_argument("sequence is too long");
     const std::vector<std::size_t> rows(input_ids.begin(), input_ids.end());
     Tensor hidden = tensor_ops::gather_rows(embeddings_, rows);
-    for (const auto& layer : layers_) { Tensor next; layer.forward(hidden, next); hidden = std::move(next); }
+    for (std::size_t i = 0; i < layers_.size(); ++i) {
+        Tensor next;
+        layers_[i].forward(hidden, next, caches.empty() ? nullptr : &caches[i]);
+        hidden = std::move(next);
+    }
     Tensor normed(hidden.shape());
     tensor_ops::layer_norm(hidden, final_norm_weight_, final_norm_bias_, mc26::NORM_EPS, normed);
     Tensor last({1, mc26::HIDDEN_SIZE});
@@ -71,12 +76,21 @@ void PhiTinyMoEModel::decode_batch(
     generated_ids.assign(batch, {});
 
     for (std::size_t b = 0; b < batch; ++b) {
-        std::vector<int> prefix = input_ids[b];
+        std::vector<int> tokens = input_ids[b];
+        if (tokens.empty() || tokens.size() > mc26::MAX_POSITION_EMBEDDINGS)
+            throw std::invalid_argument("invalid prompt length");
+        std::vector<KVCache> caches;
+        if (cuda_ops::available()) {
+            const auto capacity = tokens.size() + std::min(max_new_tokens - 1,
+                mc26::MAX_POSITION_EMBEDDINGS - tokens.size());
+            caches.reserve(layers_.size());
+            for (std::size_t i = 0; i < layers_.size(); ++i) caches.emplace_back(capacity);
+        }
         generated_ids[b].reserve(max_new_tokens);
 
         for (std::size_t step = 0; step < max_new_tokens; ++step) {
             Tensor one_logits;
-            forward(prefix, one_logits);
+            forward(tokens, caches, one_logits);
 
             const int next_token = tensor_ops::argmax(one_logits);
             std::copy_n(one_logits.data(), mc26::VOCAB_SIZE,
@@ -84,7 +98,8 @@ void PhiTinyMoEModel::decode_batch(
             generated_ids[b].push_back(next_token);
 
             if (next_token == mc26::EOS_TOKEN_ID) break;
-            prefix.push_back(next_token);
+            if (caches.empty()) tokens.push_back(next_token);
+            else tokens.assign(1, next_token);
         }
     }
 }

@@ -154,14 +154,14 @@ __global__ void layer_norm_kernel(const float* x, const float* weight, const flo
 
 __global__ void rope_kernel(float* q, float* k, std::size_t pairs, std::size_t q_heads,
                             std::size_t kv_heads, std::size_t head_dim, float theta,
-                            std::size_t q_stride, std::size_t k_stride) {
+                            std::size_t q_stride, std::size_t k_stride, std::size_t position_offset) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= pairs) return;
     const std::size_t half = head_dim / 2, j = i % half, heads = q_heads + kv_heads;
     const std::size_t head = (i / half) % heads, pos = (i / half) / heads;
     float* pair = head < q_heads ? q + pos * q_stride + head * head_dim + j
                                  : k + pos * k_stride + (head - q_heads) * head_dim + j;
-    const float angle = static_cast<float>(pos) * powf(theta, -2.0f * float(j) / float(head_dim));
+    const float angle = static_cast<float>(position_offset + pos) * powf(theta, -2.0f * float(j) / float(head_dim));
     const float c = cosf(angle), s = sinf(angle), x0 = pair[0], x1 = pair[half];
     pair[0] = x0 * c - x1 * s;
     pair[half] = x1 * c + x0 * s;
@@ -187,6 +187,42 @@ __global__ void matmul_transposed_kernel(const float* a, const float* b, float* 
         __syncthreads();
     }
     if (row < m && col < n) c[row * n + col] = sum;
+}
+
+__global__ void matvec_kernel(const float* x, const float* weights, float* out,
+                              std::size_t n, std::size_t k) {
+    const std::size_t row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= n) return;
+    const float* w = weights + row * k;
+    float sum = 0.0f;
+    if (k % 4 == 0) {
+        const auto* xv = reinterpret_cast<const float4*>(x);
+        const auto* wv = reinterpret_cast<const float4*>(w);
+        #pragma unroll 8
+        for (std::size_t i = 0; i < k / 4; ++i) {
+            const float4 v = xv[i], a = wv[i];
+            sum += v.x * a.x;
+            sum += v.y * a.y;
+            sum += v.z * a.z;
+            sum += v.w * a.w;
+        }
+    } else {
+        for (std::size_t i = 0; i < k; ++i) sum += x[i] * w[i];
+    }
+    out[row] = sum;
+}
+
+void launch_matmul(const float* a, const float* b, float* c, std::size_t m,
+                   std::size_t n, std::size_t k) {
+    if (m == 1) {
+        constexpr unsigned outputs = 32;
+        matvec_kernel<<<(n + outputs - 1) / outputs, outputs>>>(a, b, c, n, k);
+        cuda_ops::check(cudaGetLastError(), "matvec_kernel");
+        return;
+    }
+    const dim3 grid((n + tile - 1) / tile, (m + tile - 1) / tile);
+    matmul_transposed_kernel<<<grid, dim3(tile, tile)>>>(a, b, c, m, n, k);
+    cuda_ops::check(cudaGetLastError(), "matmul_transposed_kernel");
 }
 }
 
@@ -283,9 +319,7 @@ void matmul_transposed(const Tensor& a, TensorInput weights, Tensor& c) {
         DeviceInput db(weights);
         cuda_ops::DeviceBuffer<float> da(a.size()), dc(c.size());
         da.upload(a.data());
-        const dim3 grid((n + tile - 1) / tile, (m + tile - 1) / tile);
-        matmul_transposed_kernel<<<grid, dim3(tile, tile)>>>(da.get(), db.get(), dc.get(), m, n, k);
-        cuda_ops::check(cudaGetLastError(), "matmul_transposed_kernel");
+        launch_matmul(da.get(), db.get(), dc.get(), m, n, k);
         dc.download(c.data());
         return;
     }
@@ -298,6 +332,31 @@ void matmul_transposed(const Tensor& a, TensorInput weights, Tensor& c) {
             c.at(i, j) = sum;
         }
     }
+}
+
+Tensor expert_mlp_cuda(const Tensor& x, TensorInput gate, TensorInput up, TensorInput down) {
+    const std::size_t hidden = x.size(x.ndim() - 1), inner = gate.host.size(0);
+    if (gate.host.ndim() != 2 || gate.host.size(1) != hidden ||
+        up.host.shape() != gate.host.shape() || down.host.ndim() != 2 ||
+        down.host.size(0) != hidden || down.host.size(1) != inner)
+        throw std::invalid_argument("expert MLP shape");
+    Tensor result(x.shape());
+    if (!x.size()) return result;
+    const std::size_t rows = x.size() / hidden, count = rows * inner;
+    DeviceInput wg(gate), wu(up), wd(down);
+    cuda_ops::DeviceBuffer<float> input(x.size()), gated(count), expanded(count);
+    input.upload(x.data());
+    launch_matmul(input.get(), wg.get(), gated.get(), rows, inner, hidden);
+    pointwise_kernel<Pointwise::silu><<<(count + threads - 1) / threads, threads>>>(
+        gated.get(), nullptr, gated.get(), count, 0);
+    cuda_ops::check(cudaGetLastError(), "expert SiLU");
+    launch_matmul(input.get(), wu.get(), expanded.get(), rows, inner, hidden);
+    pointwise_kernel<Pointwise::mul><<<(count + threads - 1) / threads, threads>>>(
+        gated.get(), expanded.get(), gated.get(), count, count);
+    cuda_ops::check(cudaGetLastError(), "expert gate multiplication");
+    launch_matmul(gated.get(), wd.get(), input.get(), rows, hidden, inner);
+    input.download(result.data());
+    return result;
 }
 
 void add_inplace(Tensor& a, const Tensor& b) {
@@ -360,7 +419,8 @@ void layer_norm(const Tensor& x, TensorInput scale, TensorInput shift, float eps
 }
 
 void apply_rope(Tensor& q, Tensor& k, std::size_t seq_len,
-                std::size_t q_heads, std::size_t kv_heads, std::size_t head_dim, float theta) {
+                std::size_t q_heads, std::size_t kv_heads, std::size_t head_dim, float theta,
+                std::size_t position_offset) {
     const std::size_t half = head_dim / 2;
     if (!seq_len || !half) return;
     if (cuda_ops::available() && &q != &k) {
@@ -373,7 +433,7 @@ void apply_rope(Tensor& q, Tensor& k, std::size_t seq_len,
         dq.upload(q.data());
         dk.upload(k.data());
         rope_kernel<<<(pairs + threads - 1) / threads, threads>>>(dq.get(), dk.get(), pairs,
-            q_heads, kv_heads, head_dim, theta, q.size(1), k.size(1));
+            q_heads, kv_heads, head_dim, theta, q.size(1), k.size(1), position_offset);
         cuda_ops::check(cudaGetLastError(), "rope_kernel");
         dq.download(q.data());
         dk.download(k.data());
@@ -382,14 +442,16 @@ void apply_rope(Tensor& q, Tensor& k, std::size_t seq_len,
     for (std::size_t s = 0; s < seq_len; ++s) {
         for (std::size_t h = 0; h < q_heads; ++h) for (std::size_t j = 0; j < half; ++j) {
             const float inv = std::pow(theta, -2.0f * static_cast<float>(j) / static_cast<float>(head_dim));
-            const float c = std::cos(static_cast<float>(s) * inv), sn = std::sin(static_cast<float>(s) * inv);
+            const float angle = static_cast<float>(position_offset + s) * inv;
+            const float c = std::cos(angle), sn = std::sin(angle);
             const float x0 = q.at(s, h * head_dim + j), x1 = q.at(s, h * head_dim + j + half);
             q.at(s, h * head_dim + j) = x0 * c - x1 * sn;
             q.at(s, h * head_dim + j + half) = x1 * c + x0 * sn;
         }
         for (std::size_t h = 0; h < kv_heads; ++h) for (std::size_t j = 0; j < half; ++j) {
             const float inv = std::pow(theta, -2.0f * static_cast<float>(j) / static_cast<float>(head_dim));
-            const float c = std::cos(static_cast<float>(s) * inv), sn = std::sin(static_cast<float>(s) * inv);
+            const float angle = static_cast<float>(position_offset + s) * inv;
+            const float c = std::cos(angle), sn = std::sin(angle);
             const float x0 = k.at(s, h * head_dim + j), x1 = k.at(s, h * head_dim + j + half);
             k.at(s, h * head_dim + j) = x0 * c - x1 * sn;
             k.at(s, h * head_dim + j + half) = x1 * c + x0 * sn;

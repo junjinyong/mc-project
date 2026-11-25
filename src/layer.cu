@@ -8,14 +8,16 @@
 #include <stdexcept>
 
 namespace {
-__global__ void attention_kernel(const float* q, const float* k, const float* v, float* out) {
+__global__ void attention_kernel(const float* q, const float* k, const float* v,
+                                 float* out, unsigned position_offset) {
     extern __shared__ float scores[];
     constexpr unsigned dim = mc26::HEAD_DIM, q_heads = mc26::NUM_ATTENTION_HEADS;
     constexpr unsigned kv_heads = mc26::NUM_KV_HEADS;
-    const unsigned pos = blockIdx.x, qh = blockIdx.y, kh = qh / (q_heads / kv_heads);
+    const unsigned row = blockIdx.x, pos = position_offset + row;
+    const unsigned qh = blockIdx.y, kh = qh / (q_heads / kv_heads);
     const unsigned count = min(pos + 1, static_cast<unsigned>(mc26::SLIDING_WINDOW));
     const unsigned first = pos + 1 - count;
-    const float* query = q + (pos * q_heads + qh) * dim;
+    const float* query = q + (row * q_heads + qh) * dim;
     for (unsigned j = threadIdx.x; j < count; j += blockDim.x) {
         const float* key = k + ((first + j) * kv_heads + kh) * dim;
         float dot = 0.0f;
@@ -38,9 +40,52 @@ __global__ void attention_kernel(const float* q, const float* k, const float* v,
         float sum = 0.0f;
         for (unsigned j = 0; j < count; ++j)
             sum += scores[j] * v[((first + j) * kv_heads + kh) * dim + d];
-        out[(pos * q_heads + qh) * dim + d] = sum;
+        out[(row * q_heads + qh) * dim + d] = sum;
     }
 }
+
+void gpu_attention(const Tensor& q, const float* keys, const float* values,
+                   std::size_t position_offset, Tensor& out) {
+    cuda_ops::DeviceBuffer<float> dq(q.size()), result(out.size());
+    dq.upload(q.data());
+    const auto shared = std::min(position_offset + q.size(0), mc26::SLIDING_WINDOW) * sizeof(float);
+    attention_kernel<<<dim3(q.size(0), mc26::NUM_ATTENTION_HEADS), 128, shared>>>(
+        dq.get(), keys, values, result.get(), position_offset);
+    cuda_ops::check(cudaGetLastError(), "attention_kernel");
+    result.download(out.data());
+}
+}
+
+struct KVCache::Storage {
+    explicit Storage(std::size_t capacity)
+        : kv(2 * capacity * mc26::NUM_KV_HEADS * mc26::HEAD_DIM) {}
+    cuda_ops::DeviceBuffer<float> kv;
+};
+
+KVCache::KVCache(std::size_t capacity) : capacity_(capacity) {
+    if (!capacity || capacity > mc26::MAX_POSITION_EMBEDDINGS)
+        throw std::invalid_argument("KV cache capacity");
+    storage_ = std::make_unique<Storage>(capacity);
+}
+KVCache::~KVCache() = default;
+KVCache::KVCache(KVCache&&) noexcept = default;
+
+void KVCache::attend(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out) {
+    constexpr auto width = mc26::NUM_KV_HEADS * mc26::HEAD_DIM;
+    const std::size_t rows = q.size(0);
+    if (q.ndim() != 2 || q.size(1) != mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM ||
+        k.ndim() != 2 || k.size(0) != rows || k.size(1) != width ||
+        v.shape() != k.shape() || out.shape() != q.shape() || rows > capacity_ - length_)
+        throw std::invalid_argument("KV cache append shape or length");
+    if (!rows) return;
+    float* keys = storage_->kv.get();
+    float* values = keys + capacity_ * width;
+    cuda_ops::check(cudaMemcpy(keys + length_ * width, k.data(), k.size() * sizeof(float),
+                               cudaMemcpyHostToDevice), "append cached keys");
+    cuda_ops::check(cudaMemcpy(values + length_ * width, v.data(), v.size() * sizeof(float),
+                               cudaMemcpyHostToDevice), "append cached values");
+    gpu_attention(q, keys, values, length_, out);
+    length_ += rows;
 }
 
 static inline float accurate_exp(float x) {
@@ -68,6 +113,10 @@ PhiMLP::PhiMLP(const ModelLoader& loader, const std::string& prefix)
 
 void PhiMLP::forward(const Tensor& x, Tensor& y) const {
     const std::size_t rows = x.size() / x.size(x.ndim() - 1), hidden = x.size(x.ndim() - 1);
+    if (cuda_ops::available() && rows <= mc26::MAX_POSITION_EMBEDDINGS) {
+        y = tensor_ops::expert_mlp_cuda(x, w1_, w3_, w2_);
+        return;
+    }
     Tensor flat = x;
     flat.reshape({rows, hidden});
     Tensor gate({rows, w1_.size(0)}), up({rows, w3_.size(0)}), activated({rows, w1_.size(0)});
@@ -201,12 +250,14 @@ PhiAttention::PhiAttention(const ModelLoader& loader, std::size_t layer_idx)
       v_proj_(loader, "model.layers." + std::to_string(layer_idx) + ".self_attn.v_proj.weight", "model.layers." + std::to_string(layer_idx) + ".self_attn.v_proj.bias"),
       o_proj_(loader, "model.layers." + std::to_string(layer_idx) + ".self_attn.o_proj.weight", "model.layers." + std::to_string(layer_idx) + ".self_attn.o_proj.bias") {}
 
-void PhiAttention::forward(const Tensor& x, Tensor& y) const {
+void PhiAttention::forward(const Tensor& x, Tensor& y, KVCache* cache) const {
     const std::size_t s = x.size(0);
     Tensor q, k, v; q_proj_.forward(x, q); k_proj_.forward(x, k); v_proj_.forward(x, v);
-    tensor_ops::apply_rope(q, k, s, mc26::NUM_ATTENTION_HEADS, mc26::NUM_KV_HEADS, mc26::HEAD_DIM, mc26::ROPE_THETA);
+    tensor_ops::apply_rope(q, k, s, mc26::NUM_ATTENTION_HEADS, mc26::NUM_KV_HEADS,
+                           mc26::HEAD_DIM, mc26::ROPE_THETA, cache ? cache->size() : 0);
     Tensor out({s, mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM});
-    layer_ops::attention_context(q, k, v, out);
+    if (cache) cache->attend(q, k, v, out);
+    else layer_ops::attention_context(q, k, v, out);
     o_proj_.forward(out, y);
 }
 
@@ -218,15 +269,10 @@ void layer_ops::attention_context(const Tensor& q, const Tensor& k, const Tensor
         throw std::invalid_argument("attention_context shape");
     if (!s) return;
     if (cuda_ops::available()) {
-        cuda_ops::DeviceBuffer<float> dq(q.size()), dk(k.size()), dv(v.size()), dout(out.size());
-        dq.upload(q.data());
+        cuda_ops::DeviceBuffer<float> dk(k.size()), dv(v.size());
         dk.upload(k.data());
         dv.upload(v.data());
-        const auto shared = std::min(s, mc26::SLIDING_WINDOW) * sizeof(float);
-        attention_kernel<<<dim3(s, mc26::NUM_ATTENTION_HEADS), 128, shared>>>(
-            dq.get(), dk.get(), dv.get(), dout.get());
-        cuda_ops::check(cudaGetLastError(), "attention_kernel");
-        dout.download(out.data());
+        gpu_attention(q, dk.get(), dv.get(), 0, out);
         return;
     }
     const std::size_t group = mc26::NUM_ATTENTION_HEADS / mc26::NUM_KV_HEADS;
@@ -264,10 +310,10 @@ PhiDecoderLayer::PhiDecoderLayer(const ModelLoader& loader, std::size_t layer_id
       post_norm_bias_(loader.load_weight("model.layers." + std::to_string(layer_idx) + ".post_attention_layernorm.bias")),
       attention_(loader, layer_idx), moe_(loader, layer_idx) {}
 
-void PhiDecoderLayer::forward(const Tensor& x, Tensor& y) const {
+void PhiDecoderLayer::forward(const Tensor& x, Tensor& y, KVCache* cache) const {
     Tensor normed(x.shape()), attn;
     tensor_ops::layer_norm(x, input_norm_weight_, input_norm_bias_, mc26::NORM_EPS, normed);
-    attention_.forward(normed, attn);
+    attention_.forward(normed, attn, cache);
     tensor_ops::add_inplace(attn, x);
     Tensor post(attn.shape()), ff;
     tensor_ops::layer_norm(attn, post_norm_weight_, post_norm_bias_, mc26::NORM_EPS, post);

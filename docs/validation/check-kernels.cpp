@@ -65,7 +65,8 @@ static void run(const std::string& op, Comparison& verify) {
     if (op == "matmul") {
         const std::array<std::size_t, 3> shapes[] = {
             {0,7,9}, {4,0,7}, {2,3,0}, {1,1,1}, {15,17,31}, {16,16,16}, {17,31,33},
-            {1,16,4096}, {3,448,4096}, {4,4096,448}, {2,512,4096}, {1,32064,4096}
+            {1,16,4096}, {3,448,4096}, {4,4096,448}, {2,512,4096}, {1,32064,4096},
+            {1,33,31}, {1,448,4096}, {1,4096,448}, {1,512,4096}, {1,3,0}
         };
         for (auto [m,n,k] : shapes) {
             auto a = input({m,k}, 11), b = input({n,k}, 42);
@@ -138,7 +139,31 @@ static void run(const std::string& op, Comparison& verify) {
         }
         return;
     }
-    if (op == "window") {
+    if (op == "cached_decoder") {
+        const ModelLoader loader("/mc/project-data/model.bin");
+        const PhiDecoderLayer layer(loader, 0);
+        for (unsigned seed : {37, 89}) {
+            constexpr std::size_t rows = 8, h = mc26::HIDDEN_SIZE;
+            const Tensor x = input({rows,h}, seed);
+            Tensor y({rows,h});
+#ifdef GPU_CHECK
+            KVCache cache(rows);
+            std::size_t offset = 0;
+            for (std::size_t n : {5,1,1,1}) {
+                Tensor chunk({n,h}), result;
+                std::copy_n(x.data() + offset*h, n*h, chunk.data());
+                layer.forward(chunk, result, &cache);
+                std::copy_n(result.data(), result.size(), y.data() + offset*h);
+                offset += n;
+            }
+#else
+            layer.forward(x,y);
+#endif
+            verify.check(y);
+        }
+        return;
+    }
+    if (op == "window" || op == "cached_window") {
         constexpr auto s = mc26::SLIDING_WINDOW + 2, dim = mc26::HEAD_DIM;
         constexpr auto qh = mc26::NUM_ATTENTION_HEADS, kh = mc26::NUM_KV_HEADS;
         Tensor y({s,qh*dim});
@@ -149,7 +174,18 @@ static void run(const std::string& op, Comparison& verify) {
                 v.at(0,h*dim+d) = float(128+h*dim+d);
                 v.at(s-1,h*dim+d) = float(32+h);
             }
-        layer_ops::attention_context(q,k,v,y);
+        if (op == "window") {
+            layer_ops::attention_context(q,k,v,y);
+        } else {
+            KVCache cache(s);
+            for (std::size_t n : {s-3, std::size_t{1}, std::size_t{1}, std::size_t{1}}) {
+                const auto pos = cache.size();
+                Tensor query({n,qh*dim}), key({n,kh*dim}), value(key.shape()), result(query.shape());
+                std::copy_n(v.data() + pos*kh*dim, value.size(), value.data());
+                cache.attend(query,key,value,result);
+                std::copy_n(result.data(), result.size(), y.data() + pos*qh*dim);
+            }
+        }
 #else
         // Zero queries yield uniform weights over the legal window.
         for (std::size_t i = 0; i < s; ++i)

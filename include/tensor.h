@@ -100,6 +100,7 @@ namespace tensor_ops {
 Tensor gather_rows(TensorInput table, const std::vector<std::size_t>& ids);
 int argmax(const Tensor& logits);
 void matmul_transposed(const Tensor& a, TensorInput b, Tensor& c);
+Tensor expert_mlp_cuda(const Tensor& x, TensorInput gate, TensorInput up, TensorInput down);
 void add_inplace(Tensor& a, const Tensor& b);
 void add_bias_inplace(Tensor& a, TensorInput bias);
 void mul(const Tensor& a, const Tensor& b, Tensor& c);
@@ -108,5 +109,5 @@ void layer_norm(const Tensor& x, TensorInput weight, TensorInput bias,
                 float eps, Tensor& y);
 void apply_rope(Tensor& q, Tensor& k, std::size_t seq_len,
                 std::size_t q_heads, std::size_t kv_heads, std::size_t head_dim,
-                float theta);
+                float theta, std::size_t position_offset = 0);
 }

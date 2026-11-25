@@ -41,10 +41,24 @@ Tensor combine_experts(const Tensor& packed, const std::vector<std::size_t>& slo
 void attention_context(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out);
 }
 
+// One layer of one request. Keys already include RoPE at their absolute positions.
+class KVCache {
+public:
+    explicit KVCache(std::size_t capacity);
+    ~KVCache();
+    KVCache(KVCache&&) noexcept;
+    std::size_t size() const { return length_; }
+    void attend(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out);
+private:
+    struct Storage;
+    std::unique_ptr<Storage> storage_;
+    std::size_t capacity_, length_ = 0;
+};
+
 class PhiAttention {
 public:
     PhiAttention(const ModelLoader& loader, std::size_t layer_idx);
-    void forward(const Tensor& x, Tensor& y) const;
+    void forward(const Tensor& x, Tensor& y, KVCache* cache = nullptr) const;
 private:
     Linear q_proj_, k_proj_, v_proj_, o_proj_;
 };
@@ -52,7 +66,7 @@ private:
 class PhiDecoderLayer {
 public:
     PhiDecoderLayer(const ModelLoader& loader, std::size_t layer_idx);
-    void forward(const Tensor& x, Tensor& y) const;
+    void forward(const Tensor& x, Tensor& y, KVCache* cache = nullptr) const;
 private:
     ModelWeight input_norm_weight_, input_norm_bias_;
     ModelWeight post_norm_weight_, post_norm_bias_;
