@@ -138,6 +138,22 @@ Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group) const 
         spans.push_back({request->input.size(), nullptr});
     }
 
+    if (cuda_ops::available() && tokens.size() <= mc26::MAX_POSITION_EMBEDDINGS) {
+        constexpr auto width = mc26::HIDDEN_SIZE;
+        cuda_ops::DeviceBuffer<float> hidden(tokens.size()*width), last(group.size()*width), norm(group.size()*width);
+        tensor_ops::gather_device(TensorInput(embeddings_).device_data, embeddings_.size(0), width, tokens, hidden.get());
+        for (std::size_t l = 0; l < layers_.size(); ++l) {
+            for (std::size_t r = 0; r < group.size(); ++r) spans[r].cache = &group[r]->caches[l];
+            layers_[l].forward_device(hidden.get(), tokens.size(), spans);
+        }
+        tensor_ops::gather_device(hidden.get(), tokens.size(), width, last_rows, last.get());
+        tensor_ops::norm_device(last.get(), final_norm_weight_, final_norm_bias_, norm.get(), group.size());
+        Tensor logits({group.size(), mc26::VOCAB_SIZE});
+        cuda_ops::DeviceBuffer<float> output(logits.size());
+        lm_head_.forward_device(norm.get(), output.get(), group.size());
+        output.download(logits.data());
+        return logits;
+    }
     Tensor hidden = tensor_ops::gather_rows(embeddings_, tokens);
     for (std::size_t i = 0; i < layers_.size(); ++i) {
         for (std::size_t r = 0; r < group.size(); ++r)

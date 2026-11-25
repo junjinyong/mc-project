@@ -333,6 +333,36 @@ __global__ void argmax_kernel(const float* logits, int n, int* output) {
 }
 }
 
+// Device-resident forward operations. All producers and consumers use the default stream.
+void project_device(const float* input, TensorInput weight, const float* bias,
+                    float* output, std::size_t rows) {
+    const auto n = weight.host.size(0), k = weight.host.size(1);
+    launch_matmul(input, weight.device_data, output, rows, n, k);
+    if (bias) {
+        const auto count = rows * n;
+        pointwise_kernel<Pointwise::bias><<<(count + threads - 1)/threads,threads>>>(
+            output, bias, output, count, n);
+    }
+}
+void norm_device(const float* input, TensorInput weight, TensorInput bias,
+                 float* output, std::size_t rows) {
+    layer_norm_kernel<<<rows, threads>>>(input, weight.device_data, bias.device_data,
+                                        weight.host.size(), mc26::NORM_EPS, output);
+}
+void add_device(float* residual, const float* update, std::size_t count) {
+    pointwise_kernel<Pointwise::add><<<(count+threads-1)/threads,threads>>>(
+        residual, update, residual, count, count);
+}
+void gather_device(const float* source, std::size_t source_rows, std::size_t width,
+                   const std::vector<std::size_t>& ids, float* output) {
+    if (std::any_of(ids.begin(), ids.end(), [&](auto i){return i >= source_rows;}))
+        throw std::invalid_argument("device gather row index");
+    cuda_ops::DeviceBuffer<std::size_t> indices(ids.size());
+    indices.upload(ids.data());
+    const auto count = ids.size() * width;
+    gather_kernel<<<(count+threads-1)/threads,threads>>>(source, indices.get(), output, count, width);
+}
+
 Tensor gather_rows(TensorInput source, const std::vector<std::size_t>& ids) {
     const Tensor& table = source.host;
     if (table.ndim() != 2 || std::any_of(ids.begin(), ids.end(),

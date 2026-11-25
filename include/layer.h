@@ -13,6 +13,7 @@ public:
     Linear() = default;
     Linear(const ModelLoader& loader, const std::string& weight, const std::string& bias = "");
     void forward(const Tensor& x, Tensor& y) const;
+    void forward_device(const float* x, float* y, std::size_t rows) const;
 private:
     ModelWeight weight_;
     ModelWeight bias_;
@@ -31,6 +32,7 @@ class PhiMoE {
 public:
     PhiMoE(const ModelLoader& loader, std::size_t layer_idx);
     void forward(const Tensor& x, Tensor& y) const;
+    void forward_device(const float* x, float* y, std::size_t rows) const;
 private:
     struct DeviceWeights;
     std::shared_ptr<const DeviceWeights> device_weights_;
@@ -44,6 +46,11 @@ Tensor combine_experts(const Tensor& packed, const std::vector<std::size_t>& slo
 void attention_context(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out);
 }
 
+struct CacheRow {
+    float *keys, *values;
+    unsigned position;
+};
+
 // One layer of one request. Keys already include RoPE at their absolute positions.
 class KVCache {
 public:
@@ -51,6 +58,7 @@ public:
     ~KVCache();
     KVCache(KVCache&&) noexcept;
     std::size_t size() const { return length_; }
+    CacheRow append_device(std::size_t rows);
     void attend(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out);
 private:
     struct Storage;
@@ -69,6 +77,8 @@ public:
     PhiAttention(const ModelLoader& loader, std::size_t layer_idx);
     void forward(const Tensor& x, Tensor& y, KVCache* cache = nullptr) const;
     void forward(const Tensor& x, Tensor& y, const std::vector<AttentionSpan>& spans) const;
+    void forward_device(const float* x, float* y, std::size_t rows,
+                        const std::vector<AttentionSpan>& spans) const;
 private:
     Linear q_proj_, k_proj_, v_proj_, o_proj_;
 };
@@ -78,6 +88,7 @@ public:
     PhiDecoderLayer(const ModelLoader& loader, std::size_t layer_idx);
     void forward(const Tensor& x, Tensor& y, KVCache* cache = nullptr) const;
     void forward(const Tensor& x, Tensor& y, const std::vector<AttentionSpan>& spans) const;
+    void forward_device(float* hidden, std::size_t rows, const std::vector<AttentionSpan>& spans) const;
 private:
     ModelWeight input_norm_weight_, input_norm_bias_;
     ModelWeight post_norm_weight_, post_norm_bias_;

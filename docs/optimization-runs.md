@@ -9,6 +9,7 @@ Use one MPI rank per RTX 3090, two nodes, 1,024 requests, validation on and warm
 | pool-v1 | 42 | 11,899.9 | 0/1,024 | 44.97 |
 | grouped-v1, warp reduction | 42 | 8,991.7 | 1/1,024 | 57.60 |
 | grouped-ordered | 42 | 8,473.2 | 0/1,024 | 61.27 |
+| native-fp32 | 42 | 2,885.5 | 0/1,024 | 157.21 |
 
 **Small-row expert projections.** The original decode trace spent 407 ms in separate gate/up projections for two to four routed tokens. One warp now reads contiguous FP32 gate and up weights for one output channel, shares both weight loads across the routed tokens, reduces the dot products and applies SiLU and multiplication. Under the full workload, seed 42 improved by 12.19%. On one GPU the 32-request seed-73 validation passed with zero mismatches. [Original Nsight evidence](kernel-profile.md)
 
@@ -17,3 +18,5 @@ The six-shape MLP test matched the frozen CPU reference within `1.12e-7`. In the
 **Allocation reuse.** On devices supporting stream-ordered memory pools, buffers allocate and release on the same default stream as the kernels. Retaining free blocks across synchronous transfers reduced full-workload seed-42 latency by 15.6% relative to smallgate-v1. The six-shape MLP and packed decoder passed their CPU comparisons. Job 99975 provides the full-workload result.
 
 **Grouped experts.** Dispatch one grid across channels and four-row tiles drawn from all active experts. Slots map both routed choices back to their token. A first version with a warp reduction passed the CPU component tests and 32-request evaluator, but one request failed token validation at full scale (grading E2E 9,081.7 ms). The retained 16-channel, 64-K tile accumulates each dot in ascending K order. It matched all standalone MoE outputs exactly and passed the full evaluator. In the first grouped version, the one-GPU trace still counted 35,672 synchronous memcpy calls in seven decode forwards (job 99978). Next, keep activations, routing and KV appends on device.
+
+**GPU-resident inference.** Hidden activations stay on the GPU between layers. Device kernels generate expert tiles, apply rotary embeddings, append per-request keys and values, and read each request’s attention window. Only final logits return to the host from the batched forward. MoE, packed decoder, cached decoder and sliding-window CPU comparisons passed, including reordered requests. Seed 42 improved 65.9% from grouped-ordered at identical batch caps (job 100020). The single-GPU 32-request seed-73 check passed with zero mismatches.

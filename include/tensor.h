@@ -106,6 +106,11 @@ private:
 };
 
 namespace tensor_ops {
+void project_device(const float* input, TensorInput weight, const float* bias, float* output, std::size_t rows);
+void norm_device(const float* input, TensorInput weight, TensorInput bias, float* output, std::size_t rows);
+void add_device(float* residual, const float* update, std::size_t count);
+void gather_device(const float* source, std::size_t source_rows, std::size_t width,
+                   const std::vector<std::size_t>& ids, float* output);
 Tensor gather_rows(TensorInput table, const std::vector<std::size_t>& ids);
 int argmax(const Tensor& logits);
 void matmul_transposed(const Tensor& a, TensorInput b, Tensor& c);
