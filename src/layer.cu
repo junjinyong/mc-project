@@ -1,3 +1,4 @@
+#include <math_constants.h>
 #include "layer.h"
 #include <algorithm>
 #include <array>
@@ -97,13 +98,85 @@ __global__ void attention_kernel(const float* q, const float* k, const float* v,
     }
 }
 
+// One block serves the four query heads that share K/V. Transpose the keys
+// through padded shared memory so each lane can accumulate a key in order.
+template<int window>
+__global__ void short_attention(const float* q, const float* k, const float* v, float* out,
+                                unsigned offset, const CacheRow* metadata) {
+    constexpr int dim = mc26::HEAD_DIM, group = mc26::NUM_ATTENTION_HEADS / mc26::NUM_KV_HEADS;
+    static_assert(dim == 128 && group == 4, "four warps load 128 channels per head");
+    const int row = blockIdx.x, kh = blockIdx.y, head = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int qh = group*kh + head;
+    int count = offset + row + 1;
+    if (metadata) {
+        const auto cache = metadata[row];
+        k = cache.keys;
+        v = cache.values;
+        count = cache.position + 1;
+    }
+    __shared__ float keys[window][dim+1], queries[group][dim], weights[group][window];
+    const float* query = q + (row*mc26::NUM_ATTENTION_HEADS + qh)*dim;
+    for (int d = lane; d < dim; d += 32) queries[head][d] = query[d];
+    for (int pos = head; pos < count; pos += group) {
+        const float4 key = reinterpret_cast<const float4*>(k + pos*kv_width + kh*dim)[lane];
+        keys[pos][4*lane] = key.x;
+        keys[pos][4*lane+1] = key.y;
+        keys[pos][4*lane+2] = key.z;
+        keys[pos][4*lane+3] = key.w;
+    }
+    __syncthreads();
+    float score[window/32];
+    float maximum = -CUDART_INF_F;
+    #pragma unroll
+    for (int chunk=0; chunk<window/32; ++chunk) {
+        const int pos = chunk*32+lane;
+        float dot = 0.0f;
+        if (pos < count) {
+            #pragma unroll 8
+            for (int d = 0; d < dim; ++d) dot += queries[head][d]*keys[pos][d];
+        }
+        score[chunk] = dot/sqrtf(float(dim));
+        if (pos < count) maximum = fmaxf(maximum,score[chunk]);
+    }
+    for (int shift=16;shift;shift/=2) maximum = fmaxf(maximum,__shfl_xor_sync(0xffffffffu,maximum,shift));
+    #pragma unroll
+    for (int chunk=0;chunk<window/32;++chunk) {
+        const int pos = chunk*32+lane;
+        if (pos < count) weights[head][pos] = static_cast<float>(exp(double(score[chunk]-maximum)));
+    }
+    __syncwarp();
+    float sum = 0.0f;
+    if (!lane) for (int pos=0;pos<count;++pos) sum += weights[head][pos];
+    const float denominator = __shfl_sync(0xffffffffu,sum,0);
+    for (int pos=lane;pos<count;pos+=32) weights[head][pos] /= denominator;
+    __syncwarp();
+    float4 context{};
+    for (int pos=0;pos<count;++pos) {
+        const float4 value = reinterpret_cast<const float4*>(v + pos*kv_width + kh*dim)[lane];
+        const float w = weights[head][pos];
+        context.x += w*value.x; context.y += w*value.y;
+        context.z += w*value.z; context.w += w*value.w;
+    }
+    reinterpret_cast<float4*>(out + (row*mc26::NUM_ATTENTION_HEADS+qh)*dim)[lane] = context;
+}
+
+void attend_device(const float* q, const float* keys, const float* values, float* out,
+                   unsigned offset, const CacheRow* metadata, std::size_t rows, std::size_t longest) {
+    const dim3 grid(rows,mc26::NUM_KV_HEADS);
+    if (longest <= 32)
+        short_attention<32><<<grid,128>>>(q,keys,values,out,offset,metadata);
+    else if (longest <= 64)
+        short_attention<64><<<grid,128>>>(q,keys,values,out,offset,metadata);
+    else
+        attention_kernel<<<dim3(rows,mc26::NUM_ATTENTION_HEADS),128,
+                           std::min(longest,mc26::SLIDING_WINDOW)*sizeof(float)>>>(q,keys,values,out,offset,metadata);
+}
+
 void gpu_attention(const Tensor& q, const float* keys, const float* values,
                    std::size_t position_offset, Tensor& out) {
     cuda_ops::DeviceBuffer<float> dq(q.size()), result(out.size());
     dq.upload(q.data());
-    const auto shared = std::min(position_offset + q.size(0), mc26::SLIDING_WINDOW) * sizeof(float);
-    attention_kernel<<<dim3(q.size(0), mc26::NUM_ATTENTION_HEADS), 128, shared>>>(
-        dq.get(), keys, values, result.get(), position_offset);
+    attend_device(dq.get(),keys,values,result.get(),position_offset,nullptr,q.size(0),position_offset+q.size(0));
     cuda_ops::check(cudaGetLastError(), "attention_kernel");
     result.download(out.data());
 }
@@ -466,9 +539,7 @@ void PhiAttention::forward_device(const float* input, float* output, std::size_t
     v_proj_.forward_device(input, v.get(), rows);
     rotate_and_append<<<dim3(rows, mc26::NUM_ATTENTION_HEADS + mc26::NUM_KV_HEADS), mc26::HEAD_DIM / 2>>>(
         q.get(), k.get(), v.get(), metadata);
-    attention_kernel<<<dim3(rows, mc26::NUM_ATTENTION_HEADS),128,
-                       std::min(longest, mc26::SLIDING_WINDOW) * sizeof(float)>>>(
-        q.get(), nullptr, nullptr, context.get(), 0, metadata);
+    attend_device(q.get(),nullptr,nullptr,context.get(),0,metadata,rows,longest);
     o_proj_.forward_device(context.get(), output, rows);
 }
 
