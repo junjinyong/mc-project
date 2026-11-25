@@ -155,24 +155,38 @@ void pointwise(const Tensor& a, TensorInput b, Tensor& out) {
     dc.download(out.data());
 }
 
-__global__ void layer_norm_kernel(const float* x, const float* weight, const float* bias,
-                                  std::size_t h, float eps, float* y) {
-    __shared__ float mean, inv;
-    const std::size_t base = static_cast<std::size_t>(blockIdx.x) * h;
-    if (threadIdx.x == 0) {
-        float sum = 0.0f;
-        for (std::size_t j = 0; j < h; ++j) sum += x[base + j];
-        mean = sum / static_cast<float>(h);
-        float var = 0.0f;
-        for (std::size_t j = 0; j < h; ++j) {
-            const float d = x[base + j] - mean;
-            var += d * d;
-        }
-        inv = 1.0f / sqrtf(var / static_cast<float>(h) + eps);
+__device__ float block_sum(float value, float* partial) {
+    const unsigned lane = threadIdx.x % warpSize;
+    const unsigned warp = threadIdx.x / warpSize;
+    for (int offset = 16; offset; offset /= 2)
+        value += __shfl_down_sync(0xffffffffu, value, offset);
+    if (!lane) partial[warp] = value;
+    __syncthreads();
+    if (!warp) {
+        value = lane < blockDim.x / warpSize ? partial[lane] : 0.0f;
+        for (int offset = 16; offset; offset /= 2)
+            value += __shfl_down_sync(0xffffffffu, value, offset);
+        if (!lane) partial[0] = value;
     }
     __syncthreads();
+    return partial[0];
+}
+
+__global__ void layer_norm_kernel(const float* x, const float* weight, const float* bias,
+                                  std::size_t h, float eps, float* y) {
+    __shared__ float sums[32], squares[32];
+    const float* row = x + blockIdx.x * h;
+    float sum = 0.0f;
+    for (std::size_t j = threadIdx.x; j < h; j += blockDim.x) sum += row[j];
+    const float mean = block_sum(sum, sums) / static_cast<float>(h);
+    float variance = 0.0f;
+    for (std::size_t j = threadIdx.x; j < h; j += blockDim.x) {
+        const float delta = row[j] - mean;
+        variance += delta * delta;
+    }
+    const float inv = 1.0f / sqrtf(block_sum(variance, squares) / static_cast<float>(h) + eps);
     for (std::size_t j = threadIdx.x; j < h; j += blockDim.x)
-        y[base + j] = (x[base + j] - mean) * inv * weight[j] + bias[j];
+        y[blockIdx.x*h + j] = (row[j] - mean) * inv * weight[j] + bias[j];
 }
 
 __global__ void rope_kernel(float* q, float* k, std::size_t pairs, std::size_t q_heads,

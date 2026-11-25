@@ -13,6 +13,7 @@ Use one MPI rank per RTX 3090, two nodes, 1,024 requests, validation on and warm
 | dense-tc | 42 | 1,428.2 | 0/1,024 | 266.58 |
 | dense-tc | 73 | 1,465.8 | 0/1,024 | 266.71 |
 | experts-tc | 42 | 878.3 | 0/1,024 | 360.47 |
+| parallel-norm | 42 | 619.0 | 0/1,024 | 443.14 |
 
 **Small-row expert projections.** The original decode trace spent 407 ms in separate gate/up projections for two to four routed tokens. One warp now reads contiguous FP32 gate and up weights for one output channel, shares both weight loads across the routed tokens, reduces the dot products and applies SiLU and multiplication. Under the full workload, seed 42 improved by 12.19%. On one GPU the 32-request seed-73 validation passed with zero mismatches. [Original Nsight evidence](kernel-profile.md)
 
@@ -29,3 +30,5 @@ In the GPU-resident seed-73 Systems trace (job 100025), 16 requests packed 274 p
 **Tensor Core dense projections.** Store attention and language-head matrices as 16×16 half-precision tiles with a power-of-two scale per matrix. Split FP32 activations into a leading FP16 value and an FP16 residual. Multiply both by the same weights with WMMA, then combine their FP32 accumulators across short K segments. Bias is applied after rescaling. Packed and cached decoder tests agreed with the frozen CPU implementation within `2.39e-7`. Full evaluator jobs 100031 and 100032 passed on seeds 42 and 73. Seed 42 was 50.5% faster in weighted E2E than the resident-FP32 snapshot.
 
 **Grouped Tensor Core experts.** Group the two selected slots per token into 16-row expert tiles. Gate and up share packed inputs and one grid, then activation and packing feed the down projection. The device retains a scaled FP16 representation of each expert matrix and the host retains its original FP32 weights. The maximum absolute error in the standalone MoE CPU comparison was `8.65e-7`. Packed and cached decoder tests also passed. Job 100036 reduced seed-42 weighted E2E by 38.5% from dense-tc.
+
+**Parallel layer normalization.** The experts-tc Systems trace (job 100037, 286 prefill rows and seven 16-row decode passes) attributed 57.4 of 164.4 ms of decode kernel time to normalization, 55.5 ms to Tensor Core products, and 32.4 ms to the 16-output router projection. Each normalization block now reduces mean and centered variance across warps. Twelve CPU comparisons passed, maximum absolute error `2.63e-6`. At unchanged caps, job 100043 improved full-run latency by 29.5%.
