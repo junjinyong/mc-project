@@ -105,6 +105,17 @@ private:
     std::shared_ptr<const Storage> storage_;
 };
 
+// Tile-major FP16 storage and FP32 accumulation for model projections.
+class PackedMatrix {
+public:
+    PackedMatrix() = default;
+    explicit PackedMatrix(TensorInput matrix);
+    bool project(const float* x, const float* bias, float* y, std::size_t rows) const;
+private:
+    struct Storage;
+    std::shared_ptr<const Storage> storage_;
+};
+
 namespace tensor_ops {
 void project_device(const float* input, TensorInput weight, const float* bias, float* output, std::size_t rows);
 void norm_device(const float* input, TensorInput weight, TensorInput bias, float* output, std::size_t rows);

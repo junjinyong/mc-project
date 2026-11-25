@@ -146,12 +146,13 @@ void KVCache::attend(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& 
 }
 
 Linear::Linear(const ModelLoader& loader, const std::string& weight, const std::string& bias)
-    : weight_(loader.load_weight(weight)) {
+    : weight_(loader.load_weight(weight)), packed_(TensorInput(weight_)) {
     if (!bias.empty() && loader.has(bias)) bias_ = loader.load_weight(bias);
 }
 
 void Linear::forward_device(const float* x, float* y, std::size_t rows) const {
-    tensor_ops::project_device(x, weight_, TensorInput(bias_).device_data, y, rows);
+    const float* bias = TensorInput(bias_).device_data;
+    if (!packed_.project(x, bias, y, rows)) tensor_ops::project_device(x, weight_, bias, y, rows);
 }
 
 void Linear::forward(const Tensor& x, Tensor& y) const {

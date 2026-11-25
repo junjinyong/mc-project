@@ -1,3 +1,5 @@
+#include <mma.h>
+#include <cuda_fp16.h>
 #include "tensor.h"
 #include "config.h"
 #include <algorithm>
@@ -578,4 +580,107 @@ void apply_rope(Tensor& q, Tensor& k, std::size_t seq_len,
         rotate_heads(k, row, kv_heads);
     }
 }
+}
+
+
+namespace {
+namespace wmma = nvcuda::wmma;
+
+__global__ void pack_matrix_tiles(const float* weight, __half* packed, int n, int k, float scale) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n*k) return;
+    const int row = i / k, col = i % k;
+    const int tile = (row/16) * (k/16) + col/16;
+    packed[tile*256 + (row%16)*16 + col%16] = __float2half_rn(weight[i] * scale);
+}
+
+__global__ void pack_activation_tiles(const float* input, __half* packed, int m, int k) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = i / k, col = i % k;
+    if (row >= ((m+15)/16)*16) return;
+    const float x = row < m ? input[i] : 0.0f;
+    const __half hi = __float2half_rn(x);
+    const int tile = (row/16) * (k/16) + col/16;
+    const int offset = tile*512 + (row%16)*16 + col%16;
+    packed[offset] = hi;
+    packed[offset+256] = __float2half_rn(x - __half2float(hi));
+}
+
+__global__ void tensor_core_projection(const __half* input, const __half* weight, float* partial,
+                                       int nt, int kt, int mt) {
+    const int tile_n = blockIdx.x * 4 + threadIdx.x/32;
+    if (tile_n >= nt) return;
+    const int tile_m = blockIdx.y;
+    const int first = blockIdx.z * kt / gridDim.z, end = (blockIdx.z + 1) * kt / gridDim.z;
+    using Acc = wmma::fragment<wmma::accumulator,16,16,16,float>;
+    Acc total;
+    wmma::fill_fragment(total, 0.0f);
+    for (int chunk = first; chunk < end; chunk += 8) {
+        Acc high, low;
+        wmma::fill_fragment(high,0.0f);
+        wmma::fill_fragment(low,0.0f);
+        for (int p = chunk; p < min(end,chunk+8); ++p) {
+            wmma::fragment<wmma::matrix_a,16,16,16,__half,wmma::row_major> a, residual;
+            wmma::fragment<wmma::matrix_b,16,16,16,__half,wmma::col_major> b;
+            const __half* x = input + (tile_m*kt + p)*512;
+            wmma::load_matrix_sync(a, x, 16);
+            wmma::load_matrix_sync(residual, x+256, 16);
+            wmma::load_matrix_sync(b, weight + (tile_n*kt+p)*256, 16);
+            wmma::mma_sync(high,a,b,high);
+            wmma::mma_sync(low,residual,b,low);
+        }
+        #pragma unroll
+        for (int i=0; i<total.num_elements; ++i) total.x[i] += high.x[i] + low.x[i];
+    }
+    wmma::store_matrix_sync(partial+((blockIdx.z*mt+tile_m)*nt+tile_n)*256,
+                            total,16,wmma::mem_row_major);
+}
+
+__global__ void finish_projection(const float* partial, const float* bias, float* output,
+                                  int m, int n, int mt, int splits, float inverse_scale) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= m*n) return;
+    const int row = i/n, col = i%n;
+    const int tile_offset = ((row/16)*(n/16)+col/16)*256+(row%16)*16+col%16;
+    float sum = 0.0f;
+    for (int s=0; s<splits; ++s) sum += partial[s*mt*16*n+tile_offset];
+    output[i] = sum * inverse_scale + (bias ? bias[col] : 0.0f);
+}
+}
+
+struct PackedMatrix::Storage {
+    Storage(std::size_t count) : weight(count) {}
+    cuda_ops::DeviceBuffer<__half> weight;
+    int n = 0, k = 0;
+    float inverse_scale = 1.0f;
+};
+
+PackedMatrix::PackedMatrix(TensorInput matrix) {
+    if (!matrix.device_data || matrix.host.ndim() != 2) return;
+    const int n = matrix.host.size(0), k = matrix.host.size(1);
+    if (n % 16 || k % 16 || !n || !k) return;
+    float maximum = 0;
+    for (std::size_t i=0; i<matrix.host.size(); ++i) maximum = std::max(maximum, std::abs(matrix.host[i]));
+    int exponent = 0;
+    std::frexp(maximum, &exponent);
+    const float scale = std::ldexp(1.0f, std::clamp(14-exponent,-80,80));
+    auto storage = std::make_shared<Storage>(matrix.host.size());
+    storage->n = n; storage->k = k; storage->inverse_scale = 1.0f / scale;
+    pack_matrix_tiles<<<(matrix.host.size()+255)/256,256>>>(matrix.device_data, storage->weight.get(), n, k, scale);
+    cuda_ops::check(cudaGetLastError(), "pack tensor core weights");
+    storage_ = std::move(storage);
+}
+
+bool PackedMatrix::project(const float* x, const float* bias, float* y, std::size_t rows) const {
+    if (!storage_ || !rows) return false;
+    const int n = storage_->n, k = storage_->k, mt = (rows+15)/16, nt = n/16, kt = k/16;
+    const int blocks = mt*((nt+3)/4);
+    const int splits = std::min(std::max(1, kt/8), (512+blocks-1)/blocks);
+    cuda_ops::DeviceBuffer<__half> input(std::size_t(mt)*kt*512);
+    cuda_ops::DeviceBuffer<float> partial(std::size_t(splits)*mt*nt*256);
+    pack_activation_tiles<<<(mt*16*k+255)/256,256>>>(x,input.get(),rows,k);
+    tensor_core_projection<<<dim3((nt+3)/4,mt,splits),128>>>(input.get(),storage_->weight.get(),partial.get(),nt,kt,mt);
+    finish_projection<<<(rows*n+255)/256,256>>>(partial.get(),bias,y,rows,n,mt,splits,storage_->inverse_scale);
+    cuda_ops::check(cudaGetLastError(), "tensor core projection");
+    return true;
 }

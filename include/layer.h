@@ -16,6 +16,7 @@ public:
     void forward_device(const float* x, float* y, std::size_t rows) const;
 private:
     ModelWeight weight_;
+    PackedMatrix packed_;
     ModelWeight bias_;
 };
 
