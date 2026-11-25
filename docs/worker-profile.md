@@ -57,7 +57,7 @@ Nsight Systems job 100372 traced rank 4's **second** full batch on seed 73 durin
 
 Expert projections consumed **36.114 ms**, or **50.9% of decode GPU kernel time** in this batch. Gate/up alone accounted for 33.2%. Nsight Compute job 100377 sampled one gate/up launch from the first decode pass of a second full batch on one GPU, seed 73, 128 requests, 0 mismatches. It used the same row count with a different set of routed inputs. Across seven counter passes with unlocked clocks and no cache flushing, the sample took **76.032 µs**, read **60.833 MB** and wrote **2.759 MB** of DRAM traffic, about **836 GB/s** combined. Nsight reported **91.8% DRAM throughput**, **22.6% SM throughput** and **14.7% tensor-pipe active cycles** relative to their respective sustained peaks.
 
-The measurements support a bandwidth limit for this gate/up launch. The next kernel question is how the bytes read per layer change with the number of distinct active experts and routed tiles. Compare actual DRAM traffic with the minimum weight bytes required by those active experts on several layers and batches. If the gap is small, a change aimed only at eliminating redundant weight reads would have little room in those shapes.
+The measurements support a bandwidth limit for this gate/up launch. A follow-up paired the actual routing counts with DRAM reads for 96 layer calls and checked routing coverage in an eight-GPU evaluation. [Decode expert weight traffic](expert-traffic.md)
 
 ## Reproduction
 

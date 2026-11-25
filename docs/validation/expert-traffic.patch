@@ -1,0 +1,124 @@
+--- a/src/layer.cu
++++ b/src/layer.cu
+@@ -362,8 +362,9 @@
+
+ namespace {
+ constexpr int routed_rows = 16;
+-
+-__global__ void make_routed_tiles(const int* selected, int choices, ExpertTile* tiles, int* tile_count) {
++__device__ int observed_routes[mc26::NUM_LAYERS][mc26::NUM_EXPERTS + 1];
++
++__global__ void make_routed_tiles(const int* selected, int choices, ExpertTile* tiles, int* tile_count, int layer) {
+     __shared__ int counts[mc26::NUM_EXPERTS], starts[mc26::NUM_EXPERTS];
+     const int e = threadIdx.y, lane = threadIdx.x;
+     int count = 0;
+@@ -378,8 +379,10 @@
+         for (int j = 0; j < int(mc26::NUM_EXPERTS); ++j) {
+             starts[j] = next;
+             next += (counts[j] + routed_rows-1)/routed_rows;
++            observed_routes[layer][j] = counts[j];
+         }
+         *tile_count = next;
++        observed_routes[layer][mc26::NUM_EXPERTS] = next;
+     }
+     __syncthreads();
+     int prior = 0;
+@@ -416,6 +419,7 @@
+     std::array<PackedMatrix, 3 * mc26::NUM_EXPERTS> packed;
+     cuda_ops::DeviceBuffer<PackedExperts> table{1};
+     int device;
++    int layer;
+     void project(const float* input, const float* router, float* output, std::size_t rows, bool residual) const {
+         const int choices = 2 * rows;
+         const int capacity = std::min(choices, int(mc26::NUM_EXPERTS) + choices / routed_rows);
+@@ -423,7 +427,7 @@
+         cuda_ops::DeviceBuffer<ExpertTile> jobs(capacity);
+         cuda_ops::DeviceBuffer<float> slots(choices * mc26::HIDDEN_SIZE);
+         project_and_route<<<rows,dim3(32,mc26::NUM_EXPERTS),0,cuda_ops::forward_stream()>>>(input, router, selected.get());
+-        make_routed_tiles<<<1,dim3(32,mc26::NUM_EXPERTS),0,cuda_ops::forward_stream()>>>(selected.get(), choices, jobs.get(), count.get());
++        make_routed_tiles<<<1,dim3(32,mc26::NUM_EXPERTS),0,cuda_ops::forward_stream()>>>(selected.get(), choices, jobs.get(), count.get(), layer);
+         tensor_ops::project_experts(jobs.get(), count.get(), capacity, table.get(), input, slots.get());
+         const auto elements = rows * mc26::HIDDEN_SIZE;
+         if (residual) combine_slots<true><<<(elements+255)/256,256,0,cuda_ops::forward_stream()>>>(slots.get(),output,mc26::HIDDEN_SIZE,elements);
+@@ -440,6 +444,7 @@
+         experts_.emplace_back(loader, base + ".experts." + std::to_string(e));
+     if (cuda_ops::available()) {
+         auto device = std::make_shared<DeviceWeights>();
++        device->layer = layer_idx;
+         cuda_ops::check(cudaGetDevice(&device->device), "expert table device");
+         PackedExperts view;
+         for (std::size_t e = 0; e < experts_.size(); ++e) {
+@@ -461,6 +466,10 @@
+
+ void PhiMoE::forward_device(const float* x, float* y, std::size_t rows, bool residual) const {
+     device_weights_->project(x, TensorInput(gate_).device_data, y, rows, residual);
++}
++
++void read_expert_routes(int (&routes)[mc26::NUM_LAYERS][mc26::NUM_EXPERTS + 1]) {
++    cuda_ops::check(cudaMemcpyFromSymbol(routes, observed_routes, sizeof(routes)), "read routed expert counts");
+ }
+
+ void PhiMoE::forward(const Tensor& x, Tensor& y) const {
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -1,4 +1,6 @@
+ #include "model.h"
++#include <cuda_profiler_api.h>
++#include <cstdio>
+ #include "config.h"
+ #include "online_env.h"
+ #include <array>
+@@ -13,6 +15,28 @@
+ #include <future>
+ #include <stdexcept>
+ #include <utility>
++
++void read_expert_routes(int (&routes)[mc26::NUM_LAYERS][mc26::NUM_EXPERTS + 1]);
++
++namespace {
++void record_routes(unsigned batch, unsigned full, size_t step, size_t rows) {
++    static FILE* out = [] {
++        int rank;
++        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
++        const auto path = std::string(std::getenv("MC_ROUTE_TRACE")) + "/rank-" + std::to_string(rank) + ".tsv";
++        auto* f = std::fopen(path.c_str(), "w");
++        if (!f) throw std::runtime_error("cannot open " + path);
++        return f;
++    }();
++    int routes[mc26::NUM_LAYERS][mc26::NUM_EXPERTS + 1];
++    read_expert_routes(routes);
++    for (unsigned layer = 0; layer < mc26::NUM_LAYERS; ++layer) {
++        std::fprintf(out, "%u %u %zu %zu %u", batch, full, step, rows, layer);
++        for (int count : routes[layer]) std::fprintf(out, " %d", count);
++        std::fputc('\n', out);
++    }
++}
++}
+
+ namespace {
+ enum MessageTag { prompt_tag, tokens_tag, logits_tag };
+@@ -362,6 +386,11 @@
+ void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
+                                    const Completion& complete) const {
+     const auto prefill_limit = batch_limit("MC_PREFILL_BATCH", 1);
++    static unsigned batches = 0, full_batches = 0;
++    const unsigned batch = ++batches;
++    const unsigned full = inputs.size() == batch_limit("MC_BATCH_SIZE", 1) ? ++full_batches : 0;
++    const auto target = batch_limit("MC_ROUTE_BATCH", 0);
++    const auto target_step = batch_limit("MC_ROUTE_STEP", 1);
+     std::vector<Request> requests;
+     requests.reserve(inputs.size());
+     for (auto& input : inputs) {
+@@ -379,7 +408,12 @@
+             const auto count = std::min(group_limit, active.size() - first);
+             std::vector<Request*> group(active.begin() + first, active.begin() + first + count);
+             std::vector<int> sampled;
++            const bool sample = target && full == target && step == target_step;
++            if (sample) cuda_ops::check(cudaProfilerStart(), "start route sample");
+             Tensor logits = forward_batch(group, sampled);
++            if (sample) cuda_ops::check(cudaProfilerStop(), "end route sample");
++            if (step && std::getenv("MC_ROUTE_TRACE") && (!target || sample))
++                record_routes(batch, full, step, group.size());
+             for (std::size_t r = 0; r < group.size(); ++r) {
+                 auto& req = *group[r];
+                 const int next = sampled[r];
