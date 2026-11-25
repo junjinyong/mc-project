@@ -76,3 +76,9 @@ cmp obj/decode8.bin obj/packed8.bin
 ```
 
 Local comparison binaries, logs, outputs and profiling artifacts are in `obj/validation/batching/`.
+
+## Benchmark preparation check
+
+On November 25, 2026, the [benchmark tool](validation/benchmark.py) built commit `40857b3` and a separate working-tree snapshot on a compute node. All 14 source, header and launcher/build file hashes matched. Two unprofiled seed-42 runs on one node, four GPUs, 1,024 requests, caps 16/16 and warm-up off measured **30,862.0 and 29,280.7 ms weighted E2E**. Both had zero mismatches and their output binaries matched byte for byte. The 5.12% difference is a same-source repeat and illustrates why marginal gains need replication. Jobs 99896 and 99905 have raw logs and manifests in `obj/benchmarks/runs/`. [Reproduction workflow](../.agents/skills/mc-inference-experiment/SKILL.md)
+
+The same commit on two nodes with four GPUs each measured **16,060.8 ms weighted E2E**, 33.20 requests/s and zero mismatches (job 99915). The seed, request count, batch caps and warm-up matched the four-GPU runs. This is the eight-GPU baseline for future implementation comparisons. Reproduce with `python3 docs/validation/benchmark.py run batch16-40857b3 --nodes 2 --gpus 4 --seed 42` after building that label from `40857b3`.
