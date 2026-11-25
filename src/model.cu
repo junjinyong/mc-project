@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <list>
 #include <stdexcept>
 #include <utility>
 
@@ -201,6 +202,95 @@ struct PhiTinyMoEModel::Request {
     std::vector<KVCache> caches;
     Tensor logits;
     std::vector<int> generated;
+    std::vector<int> original_prompt;
+};
+
+namespace {
+struct PrefixCopy {
+    CacheRow source, destination;
+    unsigned rows;
+};
+
+__global__ void copy_prefix_kv(const PrefixCopy* copies) {
+    const auto& copy = copies[blockIdx.y];
+    if (blockIdx.x >= copy.rows) return;
+    constexpr unsigned width = mc26::HEAD_DIM * mc26::NUM_KV_HEADS;
+    for (unsigned d = threadIdx.x; d < width; d += blockDim.x) {
+        const auto i = blockIdx.x * width + d;
+        copy.destination.keys[i] = copy.source.keys[i];
+        copy.destination.values[i] = copy.source.values[i];
+    }
+}
+}
+
+// One worker owns the history for one invocation, including all layer buffers.
+struct PhiTinyMoEModel::PrefixHistory {
+    struct Entry {
+        std::vector<int> prompt;
+        std::vector<KVCache> caches;
+    };
+    static constexpr unsigned max_prompt = 32;
+    std::list<Entry> entries;
+    bool enabled;
+    bool lru;
+
+    PrefixHistory() {
+        const char* policy = std::getenv("MC_PREFIX_CACHE");
+        lru = policy && std::strcmp(policy, "lru") == 0;
+        enabled = lru || (policy && std::strcmp(policy, "fifo") == 0);
+        if (policy && !enabled && std::strcmp(policy, "off") != 0)
+            throw std::invalid_argument("MC_PREFIX_CACHE must be off, fifo or lru");
+    }
+
+    void restore(Request& request, std::vector<PrefixCopy>& copies) {
+        if (request.caches.empty() || request.input.size() > max_prompt) return;
+        request.original_prompt = request.input;
+        auto source = entries.end();
+        std::size_t longest = 0;
+        for (auto it = entries.begin(); it != entries.end(); ++it) {
+            // Recompute the last prompt row for the language head.
+            const auto limit = std::min(request.input.size() - 1, it->prompt.size());
+            std::size_t n = 0;
+            while (n < limit && request.input[n] == it->prompt[n]) ++n;
+            if (n > longest) { source = it; longest = n; }
+        }
+        if (source == entries.end()) return;
+        for (std::size_t l = 0; l < request.caches.size(); ++l)
+            copies.push_back({source->caches[l].append_device(0), request.caches[l].append_device(longest),
+                              static_cast<unsigned>(longest)});
+        request.input.erase(request.input.begin(), request.input.begin() + longest);
+        if (lru) entries.splice(entries.end(), entries, source);
+    }
+
+    void prepare(std::vector<Request>& requests, std::size_t limit, std::size_t steps) {
+        if (!enabled || steps > mc26::MAX_DECODE_TOKENS) return;
+        std::vector<PrefixCopy> copies;
+        for (std::size_t first = 0; first < requests.size();) {
+            const auto end = first + std::min(limit, requests.size() - first);
+            std::size_t tokens = 0;
+            for (auto i = first; i < end; ++i) tokens += requests[i].input.size();
+            if (tokens <= mc26::MAX_POSITION_EMBEDDINGS)
+                for (auto i = first; i < end; ++i) restore(requests[i], copies);
+            first = end;
+        }
+        if (copies.empty()) return;
+        cuda_ops::DeviceBuffer<PrefixCopy> device(copies.size());
+        device.upload(copies.data());
+        // Keep the grid within the CUDA y-dimension limit even with large custom batch caps.
+        for (std::size_t first = 0; first < copies.size(); first += 65535) {
+            const auto count = std::min<std::size_t>(65535, copies.size() - first);
+            copy_prefix_kv<<<dim3(max_prompt, count), 256>>>(device.get() + first);
+            cuda_ops::check(cudaGetLastError(), "restore prompt KV");
+        }
+    }
+
+    void remember(std::vector<Request>& requests) {
+        for (auto& request : requests) {
+            if (request.original_prompt.empty()) continue;
+            if (entries.size() == 64) entries.pop_front();
+            entries.push_back({std::move(request.original_prompt), std::move(request.caches)});
+        }
+    }
 };
 
 Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group, std::vector<int>& next) const {
@@ -266,6 +356,7 @@ Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group, std::v
 }
 
 void PhiTinyMoEModel::serve_remote(std::size_t steps) const {
+    PrefixHistory history;
     for (;;) {
         auto inputs = receive_prompts();
         if (inputs.empty()) return;
@@ -274,7 +365,7 @@ void PhiTinyMoEModel::serve_remote(std::size_t steps) const {
         std::vector<Tensor> logits(inputs.size());
         std::vector<std::vector<int>> headers(inputs.size());
         std::vector<MPI_Request> pending(2 * inputs.size());
-        decode_batch(std::move(inputs), steps, [&](std::size_t slot, Tensor&& output, std::vector<int>&& tokens) {
+        decode_batch(std::move(inputs), steps, history, [&](std::size_t slot, Tensor&& output, std::vector<int>&& tokens) {
             logits[slot] = std::move(output);
             auto& header = headers[slot];
             header = std::move(tokens);
@@ -326,11 +417,12 @@ struct PhiTinyMoEModel::ReadyQueue {
 };
 
 void PhiTinyMoEModel::serve_queue(ReadyQueue& queue, int worker, std::size_t steps, std::size_t limit) const {
+    PrefixHistory history;
     std::vector<std::vector<int>> inputs;
     std::vector<std::size_t> ids;
     while (queue.take(limit, inputs, ids)) {
         if (worker == 0) {
-            decode_batch(std::move(inputs), steps, [&](std::size_t slot, Tensor&& logits, std::vector<int>&& tokens) {
+            decode_batch(std::move(inputs), steps, history, [&](std::size_t slot, Tensor&& logits, std::vector<int>&& tokens) {
                 submit_result(ids[slot], std::move(logits), std::move(tokens));
             });
         } else {
@@ -360,16 +452,17 @@ void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
 }
 
 void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
-                                   const Completion& complete) const {
+                                   PrefixHistory& history, const Completion& complete) const {
     const auto prefill_limit = batch_limit("MC_PREFILL_BATCH", 1);
     std::vector<Request> requests;
     requests.reserve(inputs.size());
     for (auto& input : inputs) {
         auto caches = make_request_caches(input.size(), steps, layers_.size());
         requests.push_back({requests.size(), std::move(input), std::move(caches),
-                            Tensor({1, steps, mc26::VOCAB_SIZE}), {}});
+                            Tensor({1, steps, mc26::VOCAB_SIZE}), {}, {}});
     }
 
+    history.prepare(requests, prefill_limit, steps);
     std::vector<Request*> active;
     for (auto& request : requests) active.push_back(&request);
     for (std::size_t step = 0; !active.empty(); ++step) {
@@ -397,4 +490,5 @@ void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::si
         }
         active = std::move(continuing);
     }
+    history.remember(requests);
 }

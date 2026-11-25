@@ -15,12 +15,13 @@ public:
 private:
     struct Request;
     struct ReadyQueue;
+    struct PrefixHistory;
     using Completion = std::function<void(std::size_t, Tensor&&, std::vector<int>&&)>;
     void serve_queue(ReadyQueue& queue, int worker, std::size_t steps, std::size_t batch_limit) const;
     void serve_remote(std::size_t steps) const;
     Tensor forward_batch(const std::vector<Request*>& group, std::vector<int>& next) const;
     void decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
-                      const Completion& complete) const;
+                      PrefixHistory& history, const Completion& complete) const;
 
     ModelWeight embeddings_;
     ModelWeight final_norm_weight_, final_norm_bias_;
