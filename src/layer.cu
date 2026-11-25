@@ -443,31 +443,32 @@ PhiAttention::PhiAttention(const ModelLoader& loader, std::size_t layer_idx) {
     o_proj_ = projection("o_proj");
 }
 
+std::size_t layer_ops::append_cache_rows(const std::vector<AttentionSpan>& spans, CacheRow* output,
+                                         std::size_t rows) {
+    std::size_t offset = 0, longest = 0;
+    for (auto span : spans) {
+        if (!span.cache || !span.rows || span.rows > rows - offset)
+            throw std::invalid_argument("packed attention span");
+        auto row = span.cache->append_device(span.rows);
+        for (std::size_t j = 0; j < span.rows; ++j, ++row.position) output[offset++] = row;
+        longest = std::max(longest, std::size_t(row.position));
+    }
+    if (offset != rows) throw std::invalid_argument("incomplete packed attention");
+    return longest;
+}
+
 void PhiAttention::forward_device(const float* input, float* output, std::size_t rows,
-                                  const std::vector<AttentionSpan>& spans) const {
+                                  const CacheRow* metadata, std::size_t longest) const {
     cuda_ops::DeviceBuffer<float> q(rows * query_width), k(rows * kv_width), v(rows * kv_width);
     cuda_ops::DeviceBuffer<float> context(rows * query_width);
     q_proj_.forward_device(input, q.get(), rows);
     k_proj_.forward_device(input, k.get(), rows);
     v_proj_.forward_device(input, v.get(), rows);
-    std::vector<CacheRow> positions;
-    positions.reserve(rows);
-    std::size_t longest = 0;
-    for (auto span : spans) {
-        if (!span.cache || !span.rows || span.rows > rows - positions.size())
-            throw std::invalid_argument("packed attention span");
-        auto row = span.cache->append_device(span.rows);
-        for (std::size_t j = 0; j < span.rows; ++j, ++row.position) positions.push_back(row);
-        longest = std::max(longest, std::size_t(row.position));
-    }
-    if (positions.size() != rows) throw std::invalid_argument("incomplete packed attention");
-    cuda_ops::DeviceBuffer<CacheRow> metadata(rows);
-    metadata.upload(positions.data());
     rotate_and_append<<<dim3(rows, mc26::NUM_ATTENTION_HEADS + mc26::NUM_KV_HEADS), mc26::HEAD_DIM / 2>>>(
-        q.get(), k.get(), v.get(), metadata.get());
+        q.get(), k.get(), v.get(), metadata);
     attention_kernel<<<dim3(rows, mc26::NUM_ATTENTION_HEADS),128,
                        std::min(longest, mc26::SLIDING_WINDOW) * sizeof(float)>>>(
-        q.get(), nullptr, nullptr, context.get(), 0, metadata.get());
+        q.get(), nullptr, nullptr, context.get(), 0, metadata);
     o_proj_.forward_device(context.get(), output, rows);
 }
 
@@ -550,11 +551,11 @@ void PhiDecoderLayer::forward(const Tensor& x, Tensor& y, KVCache* cache) const 
     forward(x, y, std::vector<AttentionSpan>{{x.size(0), cache}});
 }
 
-void PhiDecoderLayer::forward_device(float* hidden, std::size_t rows, const std::vector<AttentionSpan>& spans) const {
+void PhiDecoderLayer::forward_device(float* hidden, std::size_t rows, const CacheRow* metadata, std::size_t longest) const {
     const auto count = rows * mc26::HIDDEN_SIZE;
     cuda_ops::DeviceBuffer<float> norm(count), update(count);
     tensor_ops::norm_device(hidden, input_norm_weight_, input_norm_bias_, norm.get(), rows);
-    attention_.forward_device(norm.get(), update.get(), rows, spans);
+    attention_.forward_device(norm.get(), update.get(), rows, metadata, longest);
     tensor_ops::add_device(hidden, update.get(), count);
     tensor_ops::norm_device(hidden, post_norm_weight_, post_norm_bias_, norm.get(), rows);
     moe_.forward_device(norm.get(), update.get(), rows);
@@ -566,7 +567,11 @@ void PhiDecoderLayer::forward(const Tensor& x, Tensor& y, const std::vector<Atte
         std::all_of(spans.begin(), spans.end(), [](const auto& span){ return span.cache != nullptr; })) {
         cuda_ops::DeviceBuffer<float> hidden(x.size());
         hidden.upload(x.data());
-        forward_device(hidden.get(), x.size(0), spans);
+        std::vector<CacheRow> positions(x.size(0));
+        const auto longest = layer_ops::append_cache_rows(spans, positions.data(), positions.size());
+        cuda_ops::DeviceBuffer<CacheRow> metadata(positions.size());
+        metadata.upload(positions.data());
+        forward_device(hidden.get(), x.size(0), metadata.get(), longest);
         y = Tensor(x.shape());
         hidden.download(y.data());
         return;

@@ -21,6 +21,12 @@ Use one MPI rank per RTX 3090, two nodes, 1,024 requests, validation on and warm
 | priority-v1, caps 24/24 | 42 | 275.2 | 0/1,024 | 585.05 |
 | warp-attn, caps 32/32 | 42 | 248.2 | 1/1,024 | 607.84 |
 | batched-sample, caps 32/32 | 42 | 213.3 | 0/1,024 | 639.57 |
+| batched-sample, caps 48/48 | 42 | 265.2 | 0/1,024 | 629.07 |
+| kv-metadata, caps 32/32 | 42 | 201.4 | 0/1,024 | 637.70 |
+| kv-metadata repeat, caps 32/32 | 42 | 226.5 | 0/1,024 | 637.90 |
+| kv-metadata, caps 32/32 | 73 | 233.8 | 0/1,024 | 650.54 |
+| posted-mpi, caps 32/32 | 42 | 184.6 | 0/1,024 | 646.89 |
+| posted-mpi, caps 32/32 | 73 | 193.3 | 0/1,024 | 644.95 |
 
 **Small-row expert projections.** The original decode trace spent 407 ms in separate gate/up projections for two to four routed tokens. One warp now reads contiguous FP32 gate and up weights for one output channel, shares both weight loads across the routed tokens, reduces the dot products and applies SiLU and multiplication. Under the full workload, seed 42 improved by 12.19%. On one GPU the 32-request seed-73 validation passed with zero mismatches. [Original Nsight evidence](kernel-profile.md)
 
@@ -48,4 +54,8 @@ In the GPU-resident seed-73 Systems trace (job 100025), 16 requests packed 274 p
 
 **Tensor Core counters.** Nsight Compute job 100071 sampled the first dense query during prefill (601 prompt rows) and the first grouped gate/up during decode (32 rows). The prefill launch measured 426 µs, 46.4% SM throughput, 25.3% DRAM throughput and 91.9% L2 sector hits. The decode expert launch measured 94 µs, 25.5% SM throughput and **91.2% DRAM throughput, 830 GB/s**. The latter has little remaining DRAM bandwidth on this GPU. Both captures passed validation. Reproduce on the annotated warp-router binary with `MC_BATCH_SIZE=32 MC_PROFILE_REQUESTS=256` and the `prefill-dense` and `decode-expert` profiling actions.
 
-**Batched sampling.** Compute the greedy token for every row of the language-head output in one grid before copying logits to host. Each request receives its complete logits at the original generation step, with the same lowest-index tie break. This removes a second upload and launch per request per step. The argmax component and 32-request validation passed. At caps 32/32 the full evaluator measured 213.3 ms with zero mismatches (job 100081), 10.7% below priority-v1.
+**Batched sampling.** Compute the greedy token for every row of the language-head output in one grid before copying logits to host. Each request receives its complete logits at the original generation step, with the same lowest-index tie break. This removes a second upload and launch per request per step. The argmax component and 32-request validation passed. At caps 32/32 the full evaluator measured 213.3 ms with zero mismatches (job 100081), 10.7% below priority-v1. Raising the caps to 48/48 increased latency by 24.3% with similar throughput. Keep 32/32.
+
+**KV metadata and service time.** Replace 32 per-layer metadata uploads with a single host-to-device transfer per packed forward. Cache pointers, positions and request ownership are unchanged. The two seed-42 repeats averaged 214.0 ms, close to the preceding 213.3 ms single measurement. No standalone weighted-latency gain is established. In the diagnostic 8-GPU run (job 100099, seed 42), all 1,024 request IDs were accounted for. Weighted dispatch-to-submission service was 188.1 of 219.2 ms. Across 18 full batches, mean worker prefill was 84.4 ms and seven decode forwards took 105.2 ms. Mean time in the entire worker batch was 249.3 ms, including output handling and any waits on MPI. Two remote full batches took 375.6 and 606.6 ms despite ordinary forward times. Test posting receive buffers before the GPU finishes.
+
+**MPI result delivery.** Rank 0 posts all return headers and FP32 logit buffers when it dispatches a batch. Each worker issues nonblocking sends as requests finish, retains their buffers, and waits before releasing them. Receive order preserves the slot header even for early EOS. Two-rank seed 73 passed 0/128, followed by full eight-GPU checks on seeds 42 and 73 (jobs 100108 and 100112). Compare with the KV-metadata repeats above.

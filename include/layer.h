@@ -73,13 +73,17 @@ struct AttentionSpan {
     KVCache* cache;
 };
 
+namespace layer_ops {
+std::size_t append_cache_rows(const std::vector<AttentionSpan>& spans, CacheRow* output, std::size_t rows);
+}
+
 class PhiAttention {
 public:
     PhiAttention(const ModelLoader& loader, std::size_t layer_idx);
     void forward(const Tensor& x, Tensor& y, KVCache* cache = nullptr) const;
     void forward(const Tensor& x, Tensor& y, const std::vector<AttentionSpan>& spans) const;
     void forward_device(const float* x, float* y, std::size_t rows,
-                        const std::vector<AttentionSpan>& spans) const;
+                        const CacheRow* metadata, std::size_t longest) const;
 private:
     Linear q_proj_, k_proj_, v_proj_, o_proj_;
 };
@@ -89,7 +93,7 @@ public:
     PhiDecoderLayer(const ModelLoader& loader, std::size_t layer_idx);
     void forward(const Tensor& x, Tensor& y, KVCache* cache = nullptr) const;
     void forward(const Tensor& x, Tensor& y, const std::vector<AttentionSpan>& spans) const;
-    void forward_device(float* hidden, std::size_t rows, const std::vector<AttentionSpan>& spans) const;
+    void forward_device(float* hidden, std::size_t rows, const CacheRow* metadata, std::size_t longest) const;
 private:
     ModelWeight input_norm_weight_, input_norm_bias_;
     ModelWeight post_norm_weight_, post_norm_bias_;

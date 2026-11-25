@@ -82,18 +82,27 @@ void submit_result(std::size_t id, Tensor&& logits, std::vector<int>&& tokens) {
 
 // The first integer identifies the batch slot, including when EOS finishes a row early.
 void receive_results(int worker, const std::vector<std::size_t>& ids, std::size_t steps) {
-    for (std::size_t i = 0; i < ids.size(); ++i) {
-        std::vector<int> header(steps + 1);
-        MPI_Status status;
-        MPI_Recv(header.data(), static_cast<int>(header.size()), MPI_INT, worker, tokens_tag,
-                 MPI_COMM_WORLD, &status);
-        int count;
-        MPI_Get_count(&status, MPI_INT, &count);
-        const auto id = ids.at(header.front());
-        Tensor logits({1, steps, mc26::VOCAB_SIZE});
-        MPI_Recv(logits.data(), static_cast<int>(logits.size()), MPI_FLOAT, worker, logits_tag,
-                 MPI_COMM_WORLD, MPI_STATUS_IGNORE);
-        submit_result(id, std::move(logits), {header.begin() + 1, header.begin() + count});
+    const auto count = ids.size();
+    std::vector<std::vector<int>> headers(count, std::vector<int>(steps + 1));
+    std::vector<Tensor> outputs;
+    outputs.reserve(count);
+    std::vector<MPI_Request> pending(2 * count);
+    for (std::size_t i = 0; i < count; ++i) {
+        outputs.emplace_back(std::vector<std::size_t>{1, steps, mc26::VOCAB_SIZE});
+        MPI_Irecv(headers[i].data(), static_cast<int>(headers[i].size()), MPI_INT, worker,
+                  tokens_tag, MPI_COMM_WORLD, &pending[2*i]);
+        MPI_Irecv(outputs[i].data(), static_cast<int>(outputs[i].size()), MPI_FLOAT, worker,
+                  logits_tag, MPI_COMM_WORLD, &pending[2*i+1]);
+    }
+    // Messages with the same source and tag arrive in send order. A header
+    // carries the actual slot, including when an early EOS completed first.
+    for (std::size_t i = 0; i < count; ++i) {
+        MPI_Status status[2];
+        MPI_Waitall(2, &pending[2*i], status);
+        int length;
+        MPI_Get_count(&status[0], MPI_INT, &length);
+        const auto& header = headers[i];
+        submit_result(ids.at(header.front()), std::move(outputs[i]), {header.begin()+1, header.begin()+length});
     }
 }
 
@@ -146,10 +155,18 @@ Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group, std::v
         constexpr auto width = mc26::HIDDEN_SIZE;
         cuda_ops::DeviceBuffer<float> hidden(tokens.size()*width), last(group.size()*width), norm(group.size()*width);
         tensor_ops::gather_device(TensorInput(embeddings_).device_data, embeddings_.size(0), width, tokens, hidden.get());
+        // Pack metadata for all layers into one transfer before the first layer.
+        // Each entry still points to the KV cache owned by that request and layer.
+        std::vector<CacheRow> positions(layers_.size() * tokens.size());
+        std::size_t longest = 0;
         for (std::size_t l = 0; l < layers_.size(); ++l) {
             for (std::size_t r = 0; r < group.size(); ++r) spans[r].cache = &group[r]->caches[l];
-            layers_[l].forward_device(hidden.get(), tokens.size(), spans);
+            longest = std::max(longest, layer_ops::append_cache_rows(spans, positions.data() + l*tokens.size(), tokens.size()));
         }
+        cuda_ops::DeviceBuffer<CacheRow> metadata(positions.size());
+        metadata.upload(positions.data());
+        for (std::size_t l = 0; l < layers_.size(); ++l)
+            layers_[l].forward_device(hidden.get(), tokens.size(), metadata.get() + l*tokens.size(), longest);
         tensor_ops::gather_device(hidden.get(), tokens.size(), width, last_rows, last.get());
         tensor_ops::norm_device(last.get(), final_norm_weight_, final_norm_bias_, norm.get(), group.size());
         Tensor logits({group.size(), mc26::VOCAB_SIZE});
@@ -186,11 +203,22 @@ void PhiTinyMoEModel::serve_remote(std::size_t steps) const {
     for (;;) {
         auto inputs = receive_prompts();
         if (inputs.empty()) return;
-        decode_batch(std::move(inputs), steps, [](std::size_t slot, Tensor&& logits, std::vector<int>&& tokens) {
-            tokens.insert(tokens.begin(), static_cast<int>(slot));
-            MPI_Send(tokens.data(), static_cast<int>(tokens.size()), MPI_INT, 0, tokens_tag, MPI_COMM_WORLD);
-            MPI_Send(logits.data(), static_cast<int>(logits.size()), MPI_FLOAT, 0, logits_tag, MPI_COMM_WORLD);
+        // Keep each send buffer alive until its transfer completes. This lets
+        // later completions enter MPI while earlier logits are still in flight.
+        std::vector<Tensor> logits(inputs.size());
+        std::vector<std::vector<int>> headers(inputs.size());
+        std::vector<MPI_Request> pending(2 * inputs.size());
+        decode_batch(std::move(inputs), steps, [&](std::size_t slot, Tensor&& output, std::vector<int>&& tokens) {
+            logits[slot] = std::move(output);
+            auto& header = headers[slot];
+            header = std::move(tokens);
+            header.insert(header.begin(), static_cast<int>(slot));
+            MPI_Isend(header.data(), static_cast<int>(header.size()), MPI_INT, 0, tokens_tag,
+                      MPI_COMM_WORLD, &pending[2*slot]);
+            MPI_Isend(logits[slot].data(), static_cast<int>(logits[slot].size()), MPI_FLOAT, 0,
+                      logits_tag, MPI_COMM_WORLD, &pending[2*slot+1]);
         });
+        MPI_Waitall(static_cast<int>(pending.size()), pending.data(), MPI_STATUSES_IGNORE);
     }
 }
 
