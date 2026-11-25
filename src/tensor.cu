@@ -21,6 +21,28 @@ bool cuda_ops::available() {
     return present;
 }
 
+bool cuda_ops::reuse_device_allocations() {
+    // Buffers and kernels use the default stream. Retain freed blocks across the
+    // synchronous host reads between layers so the next layer can reuse them.
+    static thread_local int last_device = -1;
+    static thread_local bool supported = false;
+    int device;
+    check(cudaGetDevice(&device), "get allocation device");
+    if (device != last_device) {
+        int pools;
+        check(cudaDeviceGetAttribute(&pools, cudaDevAttrMemoryPoolsSupported, device), "memory pool support");
+        if (pools) {
+            cudaMemPool_t pool;
+            check(cudaDeviceGetDefaultMemPool(&pool, device), "get default pool");
+            auto threshold = std::numeric_limits<unsigned long long>::max();
+            check(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold), "retain freed blocks");
+        }
+        supported = pools != 0;
+        last_device = device;
+    }
+    return supported;
+}
+
 struct ModelWeight::Storage {
     explicit Storage(const Tensor& values) : buffer(values.size()) {
         cuda_ops::check(cudaGetDevice(&device), "cudaGetDevice for weight");

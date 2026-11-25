@@ -16,16 +16,24 @@ inline void check(cudaError_t status, const char* operation) {
 }
 
 bool available();
+bool reuse_device_allocations();
 
 template<class T>
 class DeviceBuffer {
 public:
     explicit DeviceBuffer(std::size_t count) : count_(count) {
-        if (count_) check(cudaMalloc(&ptr_, count_ * sizeof(T)), "cudaMalloc");
+        if (!count_) return;
+        pooled_ = reuse_device_allocations();
+        if (pooled_) check(cudaMallocAsync(&ptr_, count_ * sizeof(T), nullptr), "cudaMallocAsync");
+        else check(cudaMalloc(&ptr_, count_ * sizeof(T)), "cudaMalloc");
     }
     DeviceBuffer(const DeviceBuffer&) = delete;
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-    ~DeviceBuffer() { if (ptr_) cudaFree(ptr_); }
+    ~DeviceBuffer() {
+        if (!ptr_) return;
+        if (pooled_) cudaFreeAsync(ptr_, nullptr);
+        else cudaFree(ptr_);
+    }
     T* get() const { return ptr_; }
     void upload(const T* host) const {
         if (count_) check(cudaMemcpy(ptr_, host, count_ * sizeof(T), cudaMemcpyHostToDevice), "upload");
@@ -36,6 +44,7 @@ public:
 private:
     T* ptr_ = nullptr;
     std::size_t count_;
+    bool pooled_ = false;
 };
 }
 #endif

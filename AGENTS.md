@@ -44,4 +44,4 @@ Use the repository skill [mc-inference-experiment](.agents/skills/mc-inference-e
 
 Maintain this file as the entry point for a new agent. Refresh the handoff after a verified result or decision. Distinguish measurements from hypotheses, remove superseded details, and date historical findings worth keeping. When notes grow, move detailed evidence into English Markdown under `docs/` and link it here. Periodically consolidate those notes and check the links.
 
-**Active optimization run.** Small-row gate/up fusion measured 14,103.6 ms weighted E2E, zero mismatches, eight GPUs, seed 42. Follow the [optimization experiment log](docs/optimization-runs.md) for subsequent bottlenecks and comparisons.
+**Active optimization run.** Small-row gate/up fusion and stream-ordered allocation reuse reached 11,899.9 ms weighted E2E, zero mismatches, eight GPUs, seed 42. Follow the [optimization experiment log](docs/optimization-runs.md) for subsequent bottlenecks and comparisons.
