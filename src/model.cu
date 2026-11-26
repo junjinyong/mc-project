@@ -11,6 +11,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <future>
+#include <cctype>
+#include <fstream>
+#include <sched.h>
+#include <set>
 #include <list>
 #include <limits>
 #include <stdexcept>
@@ -24,6 +28,64 @@ constexpr std::size_t refill_step = 2;
 bool can_refill(std::size_t initial, std::size_t limit, std::size_t steps) {
     return initial < limit && steps > refill_step;
 }
+
+// Use the current allocation's mask and actual PCI locality. Missing topology
+// leaves the process on its original CPUs.
+std::vector<int> local_cores(const std::string& node_file) {
+    int node = -1;
+    std::ifstream(node_file) >> node;
+    cpu_set_t allowed;
+    if (node < 0 || sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return {};
+    std::vector<int> cores;
+    std::set<std::string> seen;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &allowed)) continue;
+        const auto path = "/sys/devices/system/node/node" + std::to_string(node) +
+                          "/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list";
+        std::string siblings;
+        if (std::ifstream(path) >> siblings && seen.insert(siblings).second) cores.push_back(cpu);
+    }
+    return cores;
+}
+
+struct WorkerPlacement {
+    int compute = -1;
+    std::vector<int> dispatch;
+};
+
+WorkerPlacement placement;
+
+void prepare_placement(int device, int local_rank, int rank) {
+    char bus[32]{};
+    if (cudaDeviceGetPCIBusId(bus, sizeof(bus), device) != cudaSuccess) return;
+    std::string id(bus);
+    for (char& c : id) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const auto cores = local_cores("/sys/bus/pci/devices/" + id + "/numa_node");
+    if (!cores.empty()) placement.compute = cores[local_rank % cores.size()];
+    if (rank == 0) placement.dispatch = local_cores("/sys/class/infiniband/mlx5_0/device/numa_node");
+}
+
+class ServingCpu {
+    cpu_set_t original_;
+    bool changed_ = false;
+public:
+    explicit ServingCpu(int peer) {
+        int cpu = placement.compute;
+        if (peer > 0) {
+            if (placement.dispatch.empty()) return;
+            cpu = placement.dispatch[(peer - 1) % placement.dispatch.size()];
+        }
+        if (cpu < 0 || sched_getaffinity(0, sizeof(original_), &original_) ||
+            !CPU_ISSET(cpu, &original_)) return;
+        cpu_set_t target;
+        CPU_ZERO(&target);
+        CPU_SET(cpu, &target);
+        changed_ = sched_setaffinity(0, sizeof(target), &target) == 0;
+    }
+    ~ServingCpu() {
+        if (changed_) sched_setaffinity(0, sizeof(original_), &original_);
+    }
+};
 
 // mpirun exposes the node's allocation to each process. Select the device before
 // constructing resident weights. A per-rank CUDA mask exposes just device zero.
@@ -40,7 +102,9 @@ void bind_local_gpu() {
     if (cuda_ops::available()) {
         int count;
         cuda_ops::check(cudaGetDeviceCount(&count), "cudaGetDeviceCount");
-        cuda_ops::check(cudaSetDevice(count == 1 ? 0 : local_rank), "bind rank to GPU");
+        const int device = count == 1 ? 0 : local_rank;
+        cuda_ops::check(cudaSetDevice(device), "bind rank to GPU");
+        prepare_placement(device, local_rank, rank);
     }
 }
 
@@ -364,6 +428,7 @@ Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group, std::v
 }
 
 void PhiTinyMoEModel::serve_remote(std::size_t steps) const {
+    ServingCpu affinity(0);
     PrefixHistory history;
     const auto limit = batch_limit("MC_BATCH_SIZE", 1);
     for (;;) {
@@ -442,6 +507,7 @@ struct PhiTinyMoEModel::ReadyQueue {
 };
 
 void PhiTinyMoEModel::serve_queue(ReadyQueue& queue, int worker, std::size_t steps, std::size_t limit) const {
+    ServingCpu affinity(worker);
     PrefixHistory history;
     std::vector<std::vector<int>> inputs;
     std::vector<std::size_t> ids;
