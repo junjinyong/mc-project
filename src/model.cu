@@ -442,10 +442,16 @@ struct PhiTinyMoEModel::ReadyQueue {
             for (std::size_t i = 0; i < arrivals.size(); ++i)
                 ready[{-priorities[i], arrivals[i].size()}].push_back({std::move(arrivals[i]), arriving_ids[i]});
         }
+        std::size_t side_rows = 0;
         while (!ready.empty() && ids.size() < limit) {
             auto first = ready.begin();
-            if (urgent_only && -first->first.first < 5) break;
             auto& bucket = first->second;
+            if (urgent_only) {
+                const auto length = bucket.front().tokens.size();
+                // Keep this lane on the stream-aware packed GPU path, including long custom prompts.
+                if (-first->first.first < 5 || length > mc26::MAX_POSITION_EMBEDDINGS - side_rows) break;
+                side_rows += length;
+            }
             ids.push_back(bucket.front().id);
             inputs.push_back(std::move(bucket.front().tokens));
             bucket.pop_front();
