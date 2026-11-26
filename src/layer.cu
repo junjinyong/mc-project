@@ -41,12 +41,20 @@ void cpu_attention_head(const float* query, const float* keys, const float* valu
     }
 }
 
-__global__ void rotate_and_append(float* q, const float* k, const float* v, const CacheRow* rows) {
+__global__ void init_rotary_table(float2* table) {
+    constexpr int dim = mc26::HEAD_DIM;
+    const int j = threadIdx.x;
+    const float theta = float(blockIdx.x) * powf(mc26::ROPE_THETA, -2.0f * float(j) / float(dim));
+    table[blockIdx.x * (dim/2) + j] = make_float2(cosf(theta), sinf(theta));
+}
+
+__global__ void rotate_and_append(float* q, const float* k, const float* v, const CacheRow* rows,
+                                  const float2* table) {
     constexpr int dim = mc26::HEAD_DIM, half = dim/2;
     const int j = threadIdx.x, head = blockIdx.y;
     const CacheRow meta = rows[blockIdx.x];
-    const float theta = float(meta.position) * powf(mc26::ROPE_THETA, -2.0f * float(j) / float(dim));
-    const float c = cosf(theta), s = sinf(theta);
+    const float2 cs = table[meta.position * half + j];
+    const float c = cs.x, s = cs.y;
     if (head < int(mc26::NUM_ATTENTION_HEADS)) {
         float* pair = q + blockIdx.x * query_width + head * dim + j;
         const float a = pair[0], b = pair[half];
@@ -499,7 +507,22 @@ void PhiMoE::forward(const Tensor& x, Tensor& y) const {
     y = layer_ops::combine_experts(outputs, row_for_choice);
 }
 
-PhiAttention::PhiAttention(const ModelLoader& loader, std::size_t layer_idx) {
+struct RotaryTable {
+    cuda_ops::DeviceBuffer<float2> values{mc26::MAX_POSITION_EMBEDDINGS * (mc26::HEAD_DIM / 2)};
+    RotaryTable() {
+        init_rotary_table<<<mc26::MAX_POSITION_EMBEDDINGS, mc26::HEAD_DIM / 2>>>(values.get());
+        cuda_ops::check(cudaGetLastError(), "initialize rotary table");
+        cuda_ops::check(cudaStreamSynchronize(nullptr), "finish rotary table");
+    }
+};
+
+std::shared_ptr<const RotaryTable> layer_ops::make_rotary_table() {
+    return cuda_ops::available() ? std::make_shared<RotaryTable>() : nullptr;
+}
+
+PhiAttention::PhiAttention(const ModelLoader& loader, std::size_t layer_idx,
+                           std::shared_ptr<const RotaryTable> rotary_table)
+    : rotary_table_(rotary_table ? std::move(rotary_table) : layer_ops::make_rotary_table()) {
     const auto prefix = "model.layers." + std::to_string(layer_idx) + ".self_attn.";
     const auto projection = [&](const char* name) {
         const auto base = prefix + name;
@@ -533,7 +556,7 @@ void PhiAttention::forward_device(const float* input, float* output, std::size_t
     k_proj_.forward_device(input, k.get(), rows);
     v_proj_.forward_device(input, v.get(), rows);
     rotate_and_append<<<dim3(rows, mc26::NUM_ATTENTION_HEADS + mc26::NUM_KV_HEADS), mc26::HEAD_DIM / 2,0,cuda_ops::forward_stream()>>>(
-        q.get(), k.get(), v.get(), metadata);
+        q.get(), k.get(), v.get(), metadata, rotary_table_->values.get());
     attend_device(q.get(),nullptr,nullptr,context.get(),0,metadata,rows,longest);
     o_proj_.forward_device(context.get(), output, rows);
 }
@@ -606,12 +629,13 @@ void layer_ops::attention_context(const Tensor& q, const Tensor& k, const Tensor
     }
 }
 
-PhiDecoderLayer::PhiDecoderLayer(const ModelLoader& loader, std::size_t layer_idx)
+PhiDecoderLayer::PhiDecoderLayer(const ModelLoader& loader, std::size_t layer_idx,
+                                 std::shared_ptr<const RotaryTable> rotary_table)
     : input_norm_weight_(loader.load_weight("model.layers." + std::to_string(layer_idx) + ".input_layernorm.weight")),
       input_norm_bias_(loader.load_weight("model.layers." + std::to_string(layer_idx) + ".input_layernorm.bias")),
       post_norm_weight_(loader.load_weight("model.layers." + std::to_string(layer_idx) + ".post_attention_layernorm.weight")),
       post_norm_bias_(loader.load_weight("model.layers." + std::to_string(layer_idx) + ".post_attention_layernorm.bias")),
-      attention_(loader, layer_idx), moe_(loader, layer_idx) {}
+      attention_(loader, layer_idx, std::move(rotary_table)), moe_(loader, layer_idx) {}
 
 void PhiDecoderLayer::forward(const Tensor& x, Tensor& y, KVCache* cache) const {
     forward(x, y, std::vector<AttentionSpan>{{x.size(0), cache}});

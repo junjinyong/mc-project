@@ -77,20 +77,28 @@ namespace layer_ops {
 std::size_t append_cache_rows(const std::vector<AttentionSpan>& spans, CacheRow* output, std::size_t rows);
 }
 
+struct RotaryTable;
+namespace layer_ops {
+std::shared_ptr<const RotaryTable> make_rotary_table();
+}
+
 class PhiAttention {
 public:
-    PhiAttention(const ModelLoader& loader, std::size_t layer_idx);
+    PhiAttention(const ModelLoader& loader, std::size_t layer_idx,
+                std::shared_ptr<const RotaryTable> rotary_table = {});
     void forward(const Tensor& x, Tensor& y, KVCache* cache = nullptr) const;
     void forward(const Tensor& x, Tensor& y, const std::vector<AttentionSpan>& spans) const;
     void forward_device(const float* x, float* y, std::size_t rows,
                         const CacheRow* metadata, std::size_t longest) const;
 private:
+    std::shared_ptr<const RotaryTable> rotary_table_;
     Linear q_proj_, k_proj_, v_proj_, o_proj_;
 };
 
 class PhiDecoderLayer {
 public:
-    PhiDecoderLayer(const ModelLoader& loader, std::size_t layer_idx);
+    PhiDecoderLayer(const ModelLoader& loader, std::size_t layer_idx,
+                std::shared_ptr<const RotaryTable> rotary_table = {});
     void forward(const Tensor& x, Tensor& y, KVCache* cache = nullptr) const;
     void forward(const Tensor& x, Tensor& y, const std::vector<AttentionSpan>& spans) const;
     void forward_device(float* hidden, std::size_t rows, const CacheRow* metadata, std::size_t longest) const;

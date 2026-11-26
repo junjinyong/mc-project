@@ -140,7 +140,8 @@ PhiTinyMoEModel::PhiTinyMoEModel(const std::string& model_file) {
     final_norm_bias_ = loader.load_weight("model.norm.bias");
     lm_head_ = Linear(loader, "lm_head.weight", "lm_head.bias");
     layers_.reserve(mc26::NUM_LAYERS);
-    for (std::size_t i = 0; i < mc26::NUM_LAYERS; ++i) layers_.emplace_back(loader, i);
+    const auto rotary_table = layer_ops::make_rotary_table();
+    for (std::size_t i = 0; i < mc26::NUM_LAYERS; ++i) layers_.emplace_back(loader, i, rotary_table);
 }
 
 namespace {
