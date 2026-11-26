@@ -328,10 +328,20 @@ Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group, std::v
         const bool captured = tokens.size()==group.size() && DecodeGraphs::current &&
             DecodeGraphs::current->run(layers_,hidden.get(),metadata.get(),tokens.size(),longest);
         if (!captured) {
-            for (std::size_t l = 0; l < layers_.size(); ++l)
+            for (std::size_t l = 0; l + 1 < layers_.size(); ++l)
                 layers_[l].forward_device(hidden.get(),tokens.size(),metadata.get()+l*tokens.size(),longest);
+            const auto* final_meta = metadata.get() + (layers_.size() - 1) * tokens.size();
+            if (tokens.size() > group.size()) {
+                cuda_ops::DeviceBuffer<std::size_t> indices(last_rows.size());
+                indices.upload(last_rows.data());
+                const SelectedRows selected{indices.get(), last_rows.size(), last.get()};
+                layers_.back().forward_device(hidden.get(), tokens.size(), final_meta, longest, &selected);
+            } else {
+                layers_.back().forward_device(hidden.get(), tokens.size(), final_meta, longest);
+            }
         }
-        tensor_ops::gather_device(hidden.get(), tokens.size(), width, last_rows, last.get());
+        if (tokens.size() == group.size())
+            tensor_ops::gather_device(hidden.get(), tokens.size(), width, last_rows, last.get());
         tensor_ops::norm_device(last.get(), final_norm_weight_, final_norm_bias_, norm.get(), group.size());
         Tensor logits({group.size(), mc26::VOCAB_SIZE});
         cuda_ops::DeviceBuffer<float> output(logits.size());

@@ -169,6 +169,9 @@ void project_device(const float* input, TensorInput weight, const float* bias, f
 void norm_device(const float* input, TensorInput weight, TensorInput bias, float* output, std::size_t rows);
 void residual_norm_device(float* hidden, const float* update, TensorInput weight, TensorInput bias,
                           float* normalized, std::size_t rows);
+void selected_residual_norm_device(const float* hidden, const float* update, const std::size_t* indices,
+                                   TensorInput weight, TensorInput bias, float* residual,
+                                   float* normalized, std::size_t count);
 void add_device(float* residual, const float* update, std::size_t count);
 void gather_device(const float* source, std::size_t source_rows, std::size_t width,
                    const std::vector<std::size_t>& ids, float* output);

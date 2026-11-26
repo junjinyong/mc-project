@@ -88,12 +88,19 @@ private:
     Linear q_proj_, k_proj_, v_proj_, o_proj_;
 };
 
+struct SelectedRows {
+    const std::size_t* indices;
+    std::size_t count;
+    float* hidden;
+};
+
 class PhiDecoderLayer {
 public:
     PhiDecoderLayer(const ModelLoader& loader, std::size_t layer_idx);
     void forward(const Tensor& x, Tensor& y, KVCache* cache = nullptr) const;
     void forward(const Tensor& x, Tensor& y, const std::vector<AttentionSpan>& spans) const;
-    void forward_device(float* hidden, std::size_t rows, const CacheRow* metadata, std::size_t longest) const;
+    void forward_device(float* hidden, std::size_t rows, const CacheRow* metadata,
+                        std::size_t longest, const SelectedRows* selected = nullptr) const;
 private:
     ModelWeight input_norm_weight_, input_norm_bias_;
     ModelWeight post_norm_weight_, post_norm_bias_;

@@ -617,12 +617,20 @@ void PhiDecoderLayer::forward(const Tensor& x, Tensor& y, KVCache* cache) const 
     forward(x, y, std::vector<AttentionSpan>{{x.size(0), cache}});
 }
 
-void PhiDecoderLayer::forward_device(float* hidden, std::size_t rows, const CacheRow* metadata, std::size_t longest) const {
+void PhiDecoderLayer::forward_device(float* hidden, std::size_t rows, const CacheRow* metadata,
+                                     std::size_t longest, const SelectedRows* selected) const {
     const auto count = rows * mc26::HIDDEN_SIZE;
     cuda_ops::DeviceBuffer<float> norm(count), update(count);
     tensor_ops::norm_device(hidden, input_norm_weight_, input_norm_bias_, norm.get(), rows);
     attention_.forward_device(norm.get(), update.get(), rows, metadata, longest);
-    tensor_ops::residual_norm_device(hidden,update.get(),post_norm_weight_,post_norm_bias_,norm.get(),rows);
+    if (selected) {
+        tensor_ops::selected_residual_norm_device(hidden, update.get(), selected->indices,
+            post_norm_weight_, post_norm_bias_, selected->hidden, norm.get(), selected->count);
+        hidden = selected->hidden;
+        rows = selected->count;
+    } else {
+        tensor_ops::residual_norm_device(hidden,update.get(),post_norm_weight_,post_norm_bias_,norm.get(),rows);
+    }
     moe_.forward_device(norm.get(),hidden,rows,true);
 }
 

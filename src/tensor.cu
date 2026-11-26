@@ -210,13 +210,15 @@ __global__ void layer_norm_kernel(const float* x, const float* weight, const flo
 
 // One block owns a hidden row. Keep its 16 elements per thread in registers
 // through both reductions and combine the residual update when available.
-template<bool add_residual>
+template<bool add_residual, bool select_rows = false>
 __global__ void hidden_norm(const float* input, const float* update, float* residual,
-                            const float* weight, const float* bias, float* output) {
+                            const float* weight, const float* bias, float* output,
+                            const std::size_t* indices = nullptr) {
     constexpr int width = mc26::HIDDEN_SIZE, items = width/threads;
     static_assert(width % threads == 0);
     __shared__ float sums[32], squares[32];
-    const int base = blockIdx.x*width + threadIdx.x;
+    const int row = select_rows ? int(indices[blockIdx.x]) : int(blockIdx.x);
+    const int base = row*width + threadIdx.x;
     float values[items], sum = 0.0f;
     #pragma unroll
     for (int i=0;i<items;++i) {
@@ -224,7 +226,7 @@ __global__ void hidden_norm(const float* input, const float* update, float* resi
         float value = input[pos];
         if constexpr (add_residual) {
             value += update[pos];
-            residual[pos] = value;
+            residual[blockIdx.x*width + threadIdx.x + i*threads] = value;
         }
         values[i] = value;
         sum += value;
@@ -428,6 +430,12 @@ void norm_device(const float* input, TensorInput weight, TensorInput bias,
 void residual_norm_device(float* hidden, const float* update, TensorInput weight, TensorInput bias,
                           float* normalized, std::size_t rows) {
     hidden_norm<true><<<rows,threads,0,cuda_ops::forward_stream()>>>(hidden,update,hidden,weight.device_data,bias.device_data,normalized);
+}
+void selected_residual_norm_device(const float* hidden, const float* update, const std::size_t* indices,
+                                   TensorInput weight, TensorInput bias, float* residual,
+                                   float* normalized, std::size_t count) {
+    hidden_norm<true,true><<<count,threads,0,cuda_ops::forward_stream()>>>(
+        hidden,update,residual,weight.device_data,bias.device_data,normalized,indices);
 }
 void add_device(float* residual, const float* update, std::size_t count) {
     pointwise_kernel<Pointwise::add><<<(count+threads-1)/threads,threads,0,cuda_ops::forward_stream()>>>(
