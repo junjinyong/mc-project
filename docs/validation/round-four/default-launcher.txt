@@ -1,0 +1,27 @@
+salloc: Granted job allocation 101502
+
+=============================================
+ Model
+---------------------------------------------
+ Validation: ON
+ Warm-up: OFF
+ Max decode tokens: 8
+ Number of sequences: 1024
+ Output binary path: ./outputs.bin
+=============================================
+
+Initializing inputs and parameters...Done!
+Generating sequences (prefill + decode)...Done!
+Elapsed time: 1.563445 (sec)
+Throughput: 654.963682 (sequences/sec)
+Finalizing...Done!
+Saving outputs to ./outputs.bin...Done!
+Validating...
+Validation max abs diff: 1.65556
+Validation mean abs diff: 0.000396587
+Validation: PASSED!
+Weighted E2E latency: 128.110166 (ms)
+Grading E2E latency: 128.110166 (ms)
+Mismatched requests: 0/1024
+Model load time: 14.159526 (sec)
+salloc: Relinquishing job allocation 101502

@@ -1,0 +1,15 @@
+arm	pass	d2d_calls	d2d_us	post_graph_gathers	gather_us	post_graph_small_h2d	graph_end_to_norm_us
+before	1	3	4.192	1	2.016	1	26.816
+before	2	3	4.128	1	1.952	1	25.440
+before	3	3	4.160	1	1.984	1	25.312
+before	4	3	4.000	1	1.920	1	24.352
+before	5	3	3.968	1	1.888	1	24.896
+before	6	3	3.873	1	1.888	1	27.488
+before	7	3	3.936	1	1.856	1	25.216
+after	1	0	0.000	0	0.000	0	1.856
+after	2	0	0.000	0	0.000	0	1.792
+after	3	0	0.000	0	0.000	0	1.792
+after	4	0	0.000	0	0.000	0	1.664
+after	5	0	0.000	0	0.000	0	1.728
+after	6	0	0.000	0	0.000	0	1.728
+after	7	0	0.000	0	0.000	0	1.696

@@ -1,0 +1,13 @@
+trace-101448-control.tsv weighted E2E 132.125111 n 1024 urgent 65 side 0
+primary rank0 decode (can include an ordinary step-2 refill) all intersects side host forward False n 129 mean/median ms 8.382 7.568
+primary rank0 decode (can include an ordinary step-2 refill) max16 intersects side host forward False n 41 mean/median ms 11.153 10.727
+trace-101448-candidate.tsv weighted E2E 136.636078 n 1024 urgent 65 side 7
+primary rank0 decode (can include an ordinary step-2 refill) all intersects side host forward False n 37 mean/median ms 7.59 6.312
+primary rank0 decode (can include an ordinary step-2 refill) all intersects side host forward True n 75 mean/median ms 11.162 11.178
+primary rank0 decode (can include an ordinary step-2 refill) max16 intersects side host forward False n 6 mean/median ms 10.495 10.63
+primary rank0 decode (can include an ordinary step-2 refill) max16 intersects side host forward True n 28 mean/median ms 13.289 13.583
+all 1024 sum priorities 1934 weighted changes ms candidate-minus-control scheduled_to_assignment,service,scheduled_to_submit: 0.346 4.165 4.511
+side 7 sum priorities 45 weighted changes ms candidate-minus-control scheduled_to_assignment,service,scheduled_to_submit: -5.89 54.029 48.139
+urgent 65 sum priorities 451 weighted changes ms candidate-minus-control scheduled_to_assignment,service,scheduled_to_submit: -4.605 6.96 2.355
+ordinary 959 sum priorities 1483 weighted changes ms candidate-minus-control scheduled_to_assignment,service,scheduled_to_submit: 1.851 3.315 5.166
+selected IDs 16,97,354,461,713,813,998

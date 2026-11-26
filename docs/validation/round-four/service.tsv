@@ -1,0 +1,3 @@
+job	seed	mode	requests	priority_sum	weighted_ms	ready_to_assignment_ms	assignment_to_submit_ms	residual_ms	mismatches
+101486	73	base	1024	1934	134.222299	17.345692	104.388921	12.487686	0
+101486	73	combined	1024	1934	127.327472	16.108983	99.730456	11.488033	0

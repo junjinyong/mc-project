@@ -1,0 +1,5 @@
+report overlap-101461.sqlite default stream 7 side stream 46
+first urgent prefill urgent kernel sum ms 12.153 coincident with any main kernels ms 5.845 with main decode graph kernels ms 0.273 side kernels 743
+first cohort, all forwards urgent kernel sum ms 70.841 coincident with any main kernels ms 55.604 with main decode graph kernels ms 0.273 side kernels 5944
+first urgent prefill with actually pure incumbent forwards incl. eager (ms) 0.739 completed primary GPU forwards matched to host order 22
+all urgent forwards in capture with actually pure incumbent forwards incl. eager (ms) 38.813 completed primary GPU forwards matched to host order 22
