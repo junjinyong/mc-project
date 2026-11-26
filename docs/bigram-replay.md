@@ -32,6 +32,23 @@ At cap 3, the predictor issued two guesses in 416 passes. The first matched in 2
 
 Moving from cap 2 to 3 saved 96 passes while adding 231 target positions. In a sum of per-request service costs, cap 3 breaks even if its average time per pass across the actual mix of widths grows by 7.18% (`1433 / 1337 − 1`). The corresponding allowance for cap 4 over cap 3 is 4.62%. From cap 4 all the way to cap 7, the remaining saving was 44 passes for 399 extra target positions. The data support timing caps 3 and 4 before prioritizing longer drafts. These are offline counts for seed 42. Batched GPU time and priority-weighted latency require an online measurement.
 
+## What the draft reuses
+
+The prefix cache restores the K/V of identical leading prompt tokens from a completed request on the same GPU. In matched eight-GPU runs at caps 16/16, FIFO reduced weighted E2E by **5.986 ms** relative to disabling the cache. Exact LRU reduced it by **5.466 ms** on the same runs. Seeds 42, 73 and 1352393831 each had two comparisons per policy with 1,024 requests and zero mismatches. FIFO is the production default. Among the 1,024 public inputs, no complete prompt equals or prefixes another. Even requests that share a prompt beginning have diverged by decode. A token span copied later in a request therefore needs fresh K/V and target logits at that position. [Cache measurements](latency-round-three.md#prefix-implementation-and-replacement-policy) · [Cache implementation](../src/model.cu)
+
+The following controls use the same 256 outputs and the same verification and commit rules. Each draft sees only its own request. The prompt-span control finds the latest occurrence of the current token with a successor in the original prompt and copies up to two contiguous tokens. The generated-only control applies the bigram rule to tokens generated so far. It discards the prompt before looking for a successor.
+
+| Candidate source, up to two guesses | Accepted guesses | Decode passes summed over requests | Target positions evaluated |
+| --- | ---: | ---: | ---: |
+| Ordinary decode | 0 | 1,792 | 1,792 |
+| Bigram over prompt and generated history | 455 | 1,337 | 2,224 |
+| Contiguous copy from the prompt | 455 | 1,337 | 2,219 |
+| Bigram over generated history alone | 8 | 1,784 | 1,809 |
+
+Prompt copying and the full bigram took the same number of passes on **246/256** individual requests. At one guess, the bigram got 359 proposals right. In 354 cases the adjacent pair already appeared in the original prompt. In the other five it had appeared in the confirmed history. For **215/359** hits, the three-token sequence ending with the accepted token was new to the request. The familiar pair worked after a different preceding token. Of 1,225 eligible positions reached in this replay, 853 had a target pair never previously seen in the request, beyond the reach of this predictor.
+
+At two guesses, 169 of the 172 fully accepted two-token proposals occurred as contiguous three-token spans in the prompt, including the anchor token. Only two of the 172 spans were new to the history available when the block began. The replay supports prompt copying at new positions as the source of most saved passes. The full bigram trimmed **25.4%** of serial request-level passes while evaluating **24.1%** more target positions. The GPU must produce logits for verification and discard K/V beyond a rejection. A timing comparison would keep FIFO enabled in both arms, then measure the incremental change in unprofiled eight-GPU weighted E2E after clarifying eligibility under the course rules. [Target forward](../src/model.cu) · [Project, p. 29](2026MC-Fall-Project.pdf#page=29)
+
 ## Progress within a batch
 
 Verification can use a different number of positions for each request. For example, two candidates for A and no candidate for B require four packed target rows. A can commit three output tokens while B commits one. The next pass uses each request's own committed KV position. Rows beyond a rejected candidate still cost work in the verification pass and must be discarded. The number of successful guesses becomes known only after verification.
@@ -50,6 +67,7 @@ Replay the retained 11,284-byte transcript on the login node. It contains the ev
 python3 docs/validation/bigram-replay.py obj/validation/bigram/seed42-hjaW0c/tokens.compact
 python3 docs/validation/bigram-replay.py --width-sweep obj/validation/bigram/seed42-hjaW0c/tokens.compact
 python3 docs/validation/bigram-replay.py --batch-slots 16 obj/validation/bigram/seed42-hjaW0c/tokens.compact
+python3 docs/validation/bigram-replay.py --source-comparison obj/validation/bigram/seed42-hjaW0c/tokens.compact
 ```
 
 The same script accepts a standard indexed evaluator output. To regenerate a 256-request sample on a fresh checkout, build the frozen implementation on a compute node, then use the launcher from the login node.

@@ -11,6 +11,9 @@ from pathlib import Path
 from typing import NamedTuple
 
 
+EOS_TOKEN = 32000  # mc26::EOS_TOKEN_ID in include/config.h
+
+
 def unpack(source, fmt):
     layout = struct.Struct("<" + fmt)
     return layout.unpack(source.read(layout.size))
@@ -128,28 +131,46 @@ def draft_block(confirmed, count):
         if token is None:
             break
         draft.append(token)
-        if token == 32000:  # mc26::EOS_TOKEN_ID in include/config.h
+        if token == EOS_TOKEN:
             break
         context.append(token)
     return draft
 
 
-def replay_blocks(prompt, generated, limit, width):
+def copy_prompt_span(prompt, anchor, count):
+    # Find the latest anchor that actually has a successor in the original prompt.
+    for i in range(len(prompt) - 2, -1, -1):
+        if prompt[i] == anchor:
+            span = prompt[i + 1:i + 1 + count]
+            return span[:span.index(EOS_TOKEN) + 1] if EOS_TOKEN in span else span
+    return ()
+
+
+def verified_blocks(prompt, generated, limit, width, source):
     confirmed = [*prompt, generated[0]]
     pos = 1
     while pos < len(generated):
         # Reserve a position for the target's correction or bonus token.
         count = min(width - 1, limit - pos - 1)
-        draft = draft_block(confirmed, count)
+        if source == "prompt-span":
+            draft = copy_prompt_span(prompt, confirmed[-1], count)
+        else:
+            history = confirmed[len(prompt):] if source == "generated-bigram" else confirmed
+            draft = draft_block(history, count)
         accepted = 0
         for guess, actual in zip(draft, generated[pos:]):
             if guess != actual:
                 break
             accepted += 1
-        yield len(draft) + 1, accepted
+        yield pos, draft, accepted
         end = min(pos + accepted + 1, len(generated))
         confirmed.extend(generated[pos:end])
         pos = end
+
+
+def replay_blocks(prompt, generated, limit, width):
+    for _, draft, accepted in verified_blocks(prompt, generated, limit, width, "local-bigram"):
+        yield len(draft) + 1, accepted
 
 
 def summarize_widths(writer, prompts, generated, limit):
@@ -202,6 +223,52 @@ def summarize_batches(writer, prompts, generated, limit, slots):
                          f"{fixed_rounds / trials:.5f}", f"{refill_rounds / trials:.5f}"])
 
 
+def contains_span(tokens, span):
+    return any(tokens[i:i + len(span)] == span for i in range(len(tokens) - len(span) + 1))
+
+
+def summarize_sources(writer, prompts, generated, limit):
+    # Sorting puts a prompt immediately before a duplicate or a longer prefix match, if any.
+    ordered = sorted(prompts)
+    prefix_pair = any(a == b[:len(a)] for a, b in zip(ordered, ordered[1:]))
+    writer.writerow(["catalogue_prompts", "has_whole_prompt_prefix_pair", "requests", "ordinary_decode_steps"])
+    writer.writerow([len(prompts), int(prefix_pair), len(generated), sum(len(row) - 1 for _, row in generated)])
+    writer.writerow([])
+    fields = ["target_positions", "accepted_tokens", "accepted_pair_in_prompt",
+              "accepted_pair_new_to_history", "accepted_triple_new_to_history",
+              "fully_accepted_at_cap", "fully_accepted_span_in_prompt", "fully_accepted_span_new_at_start"]
+    writer.writerow(["width_cap", "source", "passes", "requests_with_same_pass_count_as_local_bigram", *fields])
+    for cap in range(2, min(4, limit - 1) + 1):
+        local_passes = []
+        for source in ("local-bigram", "prompt-span", "generated-bigram"):
+            totals = Counter()
+            passes = []
+            for index, row in generated:
+                prompt = prompts[index]
+                request_passes = 0
+                for pos, draft, accepted in verified_blocks(prompt, row, limit, cap, source):
+                    request_passes += 1
+                    totals["target_positions"] += 1 + len(draft)
+                    totals["accepted_tokens"] += accepted
+                    for j in range(pos, pos + accepted):
+                        history = prompt + row[:j]
+                        pair = (history[-1], row[j])
+                        totals["accepted_pair_in_prompt"] += contains_span(prompt, pair)
+                        totals["accepted_pair_new_to_history"] += not contains_span(history, pair)
+                        triple = (history[-2], history[-1], row[j])
+                        totals["accepted_triple_new_to_history"] += not contains_span(history, triple)
+                    if accepted == cap - 1:
+                        totals["fully_accepted_at_cap"] += 1
+                        span = row[pos - 1:pos + accepted]
+                        totals["fully_accepted_span_in_prompt"] += contains_span(prompt, span)
+                        totals["fully_accepted_span_new_at_start"] += not contains_span(prompt + row[:pos], span)
+                passes.append(request_passes)
+            if source == "local-bigram":
+                local_passes = passes
+            same = sum(a == b for a, b in zip(passes, local_passes))
+            writer.writerow([cap, source, sum(passes), same, *(totals[key] for key in fields)])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="an indexed model output or compact transcript")
@@ -211,10 +278,15 @@ def main():
                       help="replay chained latest-successor drafts at each verification width")
     mode.add_argument("--batch-slots", type=int, metavar="N",
                       help="compare fixed groups and FIFO refill with N active requests")
+    mode.add_argument("--source-comparison", action="store_true",
+                      help="compare prompt copying and request-local bigrams and locate accepted spans")
     args = parser.parse_args()
     prompts = read_prompts(args.inputs)
     limit, generated = read_generated(args.output)
     writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
+    if args.source_comparison:
+        summarize_sources(writer, prompts, generated, limit)
+        return
     if args.batch_slots is not None:
         summarize_batches(writer, prompts, generated, limit, args.batch_slots)
         return
