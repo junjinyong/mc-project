@@ -31,7 +31,7 @@ bool can_refill(std::size_t initial, std::size_t limit, std::size_t steps) {
 
 // Use the current allocation's mask and actual PCI locality. Missing topology
 // leaves the process on its original CPUs.
-std::vector<int> local_cores(const std::string& node_file) {
+std::vector<int> local_cpus(const std::string& node_file, bool distinct_cores) {
     int node = -1;
     std::ifstream(node_file) >> node;
     cpu_set_t allowed;
@@ -43,7 +43,7 @@ std::vector<int> local_cores(const std::string& node_file) {
         const auto path = "/sys/devices/system/node/node" + std::to_string(node) +
                           "/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list";
         std::string siblings;
-        if (std::ifstream(path) >> siblings && seen.insert(siblings).second) cores.push_back(cpu);
+        if (std::ifstream(path) >> siblings && (!distinct_cores || seen.insert(siblings).second)) cores.push_back(cpu);
     }
     return cores;
 }
@@ -60,9 +60,9 @@ void prepare_placement(int device, int local_rank, int rank) {
     if (cudaDeviceGetPCIBusId(bus, sizeof(bus), device) != cudaSuccess) return;
     std::string id(bus);
     for (char& c : id) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    const auto cores = local_cores("/sys/bus/pci/devices/" + id + "/numa_node");
+    const auto cores = local_cpus("/sys/bus/pci/devices/" + id + "/numa_node", true);
     if (!cores.empty()) placement.compute = cores[local_rank % cores.size()];
-    if (rank == 0) placement.dispatch = local_cores("/sys/class/infiniband/mlx5_0/device/numa_node");
+    if (rank == 0) placement.dispatch = local_cpus("/sys/class/infiniband/mlx5_0/device/numa_node", false);
 }
 
 class ServingCpu {
@@ -70,16 +70,19 @@ class ServingCpu {
     bool changed_ = false;
 public:
     explicit ServingCpu(int peer) {
-        int cpu = placement.compute;
-        if (peer > 0) {
-            if (placement.dispatch.empty()) return;
-            cpu = placement.dispatch[(peer - 1) % placement.dispatch.size()];
-        }
-        if (cpu < 0 || sched_getaffinity(0, sizeof(original_), &original_) ||
-            !CPU_ISSET(cpu, &original_)) return;
+        if (sched_getaffinity(0, sizeof(original_), &original_)) return;
         cpu_set_t target;
         CPU_ZERO(&target);
-        CPU_SET(cpu, &target);
+        if (peer == 0) {
+            const int cpu = placement.compute;
+            if (cpu < 0 || !CPU_ISSET(cpu, &original_)) return;
+            CPU_SET(cpu, &target);
+        } else {
+            // Dispatch and its late-refill helper can both be runnable.
+            for (int cpu : placement.dispatch)
+                if (CPU_ISSET(cpu, &original_)) CPU_SET(cpu, &target);
+            if (!CPU_COUNT(&target)) return;
+        }
         changed_ = sched_setaffinity(0, sizeof(target), &target) == 0;
     }
     ~ServingCpu() {
