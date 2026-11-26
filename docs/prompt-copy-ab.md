@@ -1,8 +1,10 @@
 # Two-token prompt lookup on eight GPUs
 
+**Historical experiment.** On November 26, 2026, the user relayed the TA’s ruling that speculative decoding is prohibited for this project. The measurements below predate that clarification. The production implementation uses ordinary greedy decoding and starts each timed invocation with a fresh FIFO prefix cache.
+
 The control is the frozen greedy decoder at `3057fbc`. The candidate proposes at most two consecutive tokens following the latest occurrence of the current token with a successor in the same request's original prompt. Its causal forward computes the original model's full vocabulary logits for the anchor and each candidate position. It emits the matching prefix followed by the target's correction or bonus, respecting EOS and the eight-token limit. Rejected KV positions are made available for overwrite in every layer. The original MPI scheduler, partial-batch refill and 64-entry FIFO prefix cache are shared by both arms. Prompt copying is opt-in on the [experiment branch](https://github.com/junjinyong/mc-project/commit/18d9bd0).
 
-The frozen seed-73 profile put two ordinary decode rounds near 10 ms each for incumbent requests in batches without late admission. Offline prompt lookup saved 455 of 1,792 serial decode calls on 256 requests. The hypothesis was that sharing the model's weights across verification positions would reduce weighted E2E. A flat or higher paired E2E despite fewer serial calls would refute the benefit for this implementation. The user requested an experimental measurement while the course interpretation remains open. [Frozen profile](validation/round-three/scheduling-traces.txt) · [Offline replay and course rules](bigram-replay.md#course-ruling-and-online-comparison)
+The frozen seed-73 profile put two ordinary decode rounds near 10 ms each for incumbent requests in batches without late admission. Offline prompt lookup saved 455 of 1,792 serial decode calls on 256 requests. The hypothesis was that sharing the model's weights across verification positions would reduce weighted E2E. A flat or higher paired E2E despite fewer serial calls would refute the benefit for this implementation. [Frozen profile](validation/round-three/scheduling-traces.txt) · [Offline replay and course rules](bigram-replay.md#course-ruling-and-online-comparison)
 
 ## Unprofiled weighted E2E
 
@@ -42,7 +44,7 @@ The stock evaluator passed on one RTX 3090 for one request and for a separate 32
 
 A separate synthetic sampling fixture, job 101084, forced full acceptance, disagreement on the first or second candidate, early EOS, repeated anchors and termination at the generation limit. Both arms ran the real model and generated identical committed token IDs and lengths on all 16 request executions. The fixture checked all 32 KV lengths after every forward and reused 25 prompt rows on the second wave. Maximum normalized difference across the committed logits was 0.00017318. The scored executables use the original greedy argmax. [Fixture](https://github.com/junjinyong/mc-project/blob/18d9bd0/docs/validation/prompt-copy-fixture.cu)
 
-## Reproduction
+## Historical reproduction commands
 
 From a fresh checkout containing this note, prepare the two implementations and build them on a compute node. The paired runner reads its binary paths from the environment. It records the node list, SHA-256 and evaluator output for each arm under `obj/validation/prompt-copy-runs/$SLURM_JOB_ID/`.
 

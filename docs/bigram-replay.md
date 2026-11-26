@@ -12,7 +12,7 @@ Only one earlier model output remained on disk. Slurm job 100927 collected a sam
 
 Prefill supplies token 1. On a hit, the replay commits both the verified token and the following target token, subject to EOS and the generation limit. On a miss or an abstention it commits one target token. The final slot uses an ordinary decode step. **354 of the 359 successful proposals** matched a token pair that already appeared adjacent in the original prompt.
 
-Across requests, the replay took **1,433 decode steps versus 1,792** in the original traces, a **20.0% reduction**. Of the 256 requests, 196 saved at least one step. The 1,433 comprise 873 ordinary steps and 560 two-position verifications. Assuming constant ordinary step time and negligible lookup cost on abstention, the break-even cost of a proposal including verification is `(1792 − 873) / 560 = 1.641` times an ordinary step. This counts request-level work. GPU batch composition, CUDA Graph coverage, logit transfers and queueing determine actual weighted latency. The verifier's runtime and its eight-GPU E2E are unmeasured. The specification asks students to clarify ambiguous changes to model or program logic. [Project, p. 29](2026MC-Fall-Project.pdf#page=29)
+Across requests, the replay took **1,433 decode steps versus 1,792** in the original traces, a **20.0% reduction**. Of the 256 requests, 196 saved at least one step. The 1,433 comprise 873 ordinary steps and 560 two-position verifications. Assuming constant ordinary step time and negligible lookup cost on abstention, the break-even cost of a proposal including verification is `(1792 − 873) / 560 = 1.641` times an ordinary step. This counts request-level work. GPU batch composition, CUDA Graph coverage, logit transfers and queueing determine actual weighted latency. The verifier's runtime and its eight-GPU E2E are unmeasured. The [course ruling](#course-ruling-and-online-comparison) excludes speculative decoding from the project.
 
 ## Longer drafts
 
@@ -30,7 +30,7 @@ The same 256 saved outputs support a replay at every feasible width. Width is th
 
 At cap 3, the predictor issued two guesses in 416 passes. The first matched in 259, and both matched in 172 (41.3% of the 416). Conditional on the first match, the second matched 66.4% of the time. At cap 4, the predictor issued three guesses in 296 passes. The first two matched in 129 and all three matched in 93 (31.4% of the 296). The conditional third-token match rate was 72.1%. Each denominator uses full-width proposals from that cap's own replay.
 
-Moving from cap 2 to 3 saved 96 passes while adding 231 target positions. In a sum of per-request service costs, cap 3 breaks even if its average time per pass across the actual mix of widths grows by 7.18% (`1433 / 1337 − 1`). The corresponding allowance for cap 4 over cap 3 is 4.62%. From cap 4 all the way to cap 7, the remaining saving was 44 passes for 399 extra target positions. The data support timing caps 3 and 4 before prioritizing longer drafts. These are offline counts for seed 42. Batched GPU time and priority-weighted latency require an online measurement.
+Moving from cap 2 to 3 saved 96 passes while adding 231 target positions. In a sum of per-request service costs, cap 3 breaks even if its average time per pass across the actual mix of widths grows by 7.18% (`1433 / 1337 − 1`). The corresponding allowance for cap 4 over cap 3 is 4.62%. From cap 4 all the way to cap 7, the remaining saving was 44 passes for 399 extra target positions. These are offline counts for seed 42. Batched GPU time and priority-weighted latency require an online measurement.
 
 ## What the draft reuses
 
@@ -51,9 +51,9 @@ At two guesses, 169 of the 172 fully accepted two-token proposals occurred as co
 
 ## Course ruling and online comparison
 
-As of November 26, 2026, eligibility of the two-token prompt-copy experiment remains unconfirmed. Page 35 recommends batching multiple inputs and using KV caches. Page 29 prohibits changes to program logic and alternative algorithms that produce the same output, and directs ambiguous cases to the TA. The open question is whether verifying up to two provisional positions within one request in a single causal forward, then advancing by a variable count, is permitted. All committed tokens and full logits would come from the original model inside the timed run. No course-staff ruling on this case was available in the reviewed materials. [Project rules, p. 29](2026MC-Fall-Project.pdf#page=29) · [Optimization examples, p. 35](2026MC-Fall-Project.pdf#page=35)
+On November 26, 2026, the user relayed the TA’s ruling. Reusing exact prefix KV from another request in the same timed invocation is permitted. Warm-up data must be discarded before measurement. The TA classifies speculative decoding as a different algorithm and prohibits the proposed prompt-copy verification even when the original model computes every committed logit. [Project rules, p. 29](2026MC-Fall-Project.pdf#page=29) · [Optimization examples, p. 35](2026MC-Fall-Project.pdf#page=35)
 
-The user requested a performance trial while awaiting clarification. The isolated two-token prompt-copy verifier added **3.924 ms** to weighted E2E across six unprofiled pairs on three seeds, with FIFO enabled and zero mismatches on both arms. The measured scheduler keeps ordinary greedy decoding as the default. The chained bigram results above remain offline counts. [Online A/B and diagnostics](prompt-copy-ab.md)
+The historical performance trial preceded the ruling. The isolated two-token prompt-copy verifier added **3.924 ms** to weighted E2E across six unprofiled pairs on three seeds, with FIFO enabled and zero mismatches on both arms. The measured scheduler keeps ordinary greedy decoding as the default. The chained bigram results above remain offline counts. [Online A/B and diagnostics](prompt-copy-ab.md)
 
 ## Progress within a batch
 
