@@ -211,6 +211,56 @@ struct PhiTinyMoEModel::Request {
     Tensor logits;
     std::vector<int> generated;
     std::vector<int> original_prompt;
+    float* next_logits() { return &logits.at(0, generated.size(), 0); }
+};
+
+// One outstanding FP32 transfer per worker. Each selected request owns its final
+// host tensor until completion. The following forward can start as soon as its
+// token IDs arrive. It drains the previous copy before reusing this output slab.
+struct PhiTinyMoEModel::LogitTransfer {
+    static constexpr std::size_t max_rows = 32;
+    struct Storage {
+        cuda_ops::DeviceBuffer<float> device{max_rows * mc26::VOCAB_SIZE};
+        float* host = nullptr;
+        cudaStream_t stream = nullptr;
+        Storage() {
+            cuda_ops::check(cudaMallocHost(&host, max_rows * mc26::VOCAB_SIZE * sizeof(float)), "pin logits");
+            const auto status = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+            if (status != cudaSuccess) {
+                cudaFreeHost(host);
+                cuda_ops::check(status, "create logit copy stream");
+            }
+        }
+        ~Storage() {
+            cudaStreamSynchronize(stream);
+            cudaStreamDestroy(stream);
+            cudaFreeHost(host);
+        }
+    };
+    std::unique_ptr<Storage> storage;
+    std::vector<float*> destinations;
+
+    void finish() {
+        if (destinations.empty()) return;
+        cuda_ops::check(cudaStreamSynchronize(storage->stream), "wait for full logits");
+        for (std::size_t r = 0; r < destinations.size(); ++r)
+            std::copy_n(storage->host + r * mc26::VOCAB_SIZE, mc26::VOCAB_SIZE, destinations[r]);
+        destinations.clear();
+    }
+
+    float* acquire() {
+        finish();
+        if (!storage) storage = std::make_unique<Storage>();
+        return storage->device.get();
+    }
+
+    // The synchronous token-ID read has already joined the producer stream.
+    void start(const std::vector<Request*>& group) {
+        for (auto* request : group) destinations.push_back(request->next_logits());
+        cuda_ops::check(cudaMemcpyAsync(storage->host, storage->device.get(),
+            group.size() * mc26::VOCAB_SIZE * sizeof(float), cudaMemcpyDeviceToHost, storage->stream),
+            "copy full logits");
+    }
 };
 
 namespace {
@@ -301,7 +351,8 @@ struct PhiTinyMoEModel::PrefixHistory {
     }
 };
 
-Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group, std::vector<int>& next) const {
+void PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group, std::vector<int>& next,
+                                    LogitTransfer& transfer) const {
     next.resize(group.size());
     std::vector<std::size_t> tokens, last_rows;
     std::vector<AttentionSpan> spans;
@@ -341,14 +392,22 @@ Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group, std::v
         cuda_ops::DeviceBuffer<float> last(single_row ? 0 : group.size()*width), norm(group.size()*width);
         if (!single_row) tensor_ops::gather_device(hidden, tokens.size(), width, last_rows, last.get());
         tensor_ops::norm_device(single_row ? hidden : last.get(), final_norm_weight_, final_norm_bias_, norm.get(), group.size());
-        Tensor logits({group.size(), mc26::VOCAB_SIZE});
-        cuda_ops::DeviceBuffer<float> output(logits.size());
-        lm_head_.forward_device(norm.get(), output.get(), group.size());
+        const bool staged = group.size() <= LogitTransfer::max_rows;
+        cuda_ops::DeviceBuffer<float> overflow(staged ? 0 : group.size() * mc26::VOCAB_SIZE);
+        float* output = staged ? transfer.acquire() : overflow.get();
+        lm_head_.forward_device(norm.get(), output, group.size());
         cuda_ops::DeviceBuffer<int> sampled(group.size());
-        tensor_ops::argmax_device(output.get(), mc26::VOCAB_SIZE, sampled.get(), group.size());
-        output.download(logits.data());
+        tensor_ops::argmax_device(output, mc26::VOCAB_SIZE, sampled.get(), group.size());
         sampled.download(next.data());
-        return logits;
+        if (staged) {
+            transfer.start(group);
+        } else {
+            Tensor logits({group.size(), mc26::VOCAB_SIZE});
+            overflow.download(logits.data());
+            for (std::size_t r = 0; r < group.size(); ++r)
+                std::copy_n(&logits.at(r, 0), mc26::VOCAB_SIZE, group[r]->next_logits());
+        }
+        return;
     }
     Tensor hidden = tensor_ops::gather_rows(embeddings_, tokens);
     for (std::size_t i = 0; i < layers_.size(); ++i) {
@@ -367,12 +426,13 @@ Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group, std::v
     for (std::size_t r = 0; r < group.size(); ++r) {
         const float* row = logits.data() + r * mc26::VOCAB_SIZE;
         next[r] = std::max_element(row, row + mc26::VOCAB_SIZE) - row;
+        std::copy_n(row, mc26::VOCAB_SIZE, group[r]->next_logits());
     }
-    return logits;
 }
 
 void PhiTinyMoEModel::serve_remote(std::size_t steps) const {
     PrefixHistory history;
+    LogitTransfer transfer;
     const auto limit = batch_limit("MC_BATCH_SIZE", 1);
     for (;;) {
         auto inputs = receive_prompts();
@@ -390,7 +450,7 @@ void PhiTinyMoEModel::serve_remote(std::size_t steps) const {
             MPI_Send(&credit, 1, MPI_INT, 0, credit_tag, MPI_COMM_WORLD);
             return credit ? receive_prompts(refill_tag) : std::vector<std::vector<int>>{};
         };
-        decode_batch(std::move(inputs), steps, history, [&](std::size_t slot, Tensor&& output, std::vector<int>&& tokens) {
+        decode_batch(std::move(inputs), steps, history, transfer, [&](std::size_t slot, Tensor&& output, std::vector<int>&& tokens) {
             const bool late = slot >= initial;
             tokens.insert(tokens.begin(), static_cast<int>(late ? slot-initial : slot));
             outputs.push_back({std::move(output), std::move(tokens)});
@@ -451,6 +511,7 @@ struct PhiTinyMoEModel::ReadyQueue {
 
 void PhiTinyMoEModel::serve_queue(ReadyQueue& queue, int worker, std::size_t steps, std::size_t limit) const {
     PrefixHistory history;
+    LogitTransfer transfer;
     std::vector<std::vector<int>> inputs;
     std::vector<std::size_t> ids;
     while (queue.take(limit, inputs, ids)) {
@@ -464,7 +525,7 @@ void PhiTinyMoEModel::serve_queue(ReadyQueue& queue, int worker, std::size_t ste
                     ids.insert(ids.end(), late_ids.begin(), late_ids.end());
                 return incoming;
             };
-            decode_batch(std::move(inputs), steps, history, [&](std::size_t slot, Tensor&& logits, std::vector<int>&& tokens) {
+            decode_batch(std::move(inputs), steps, history, transfer, [&](std::size_t slot, Tensor&& logits, std::vector<int>&& tokens) {
                 submit_result(ids[slot], std::move(logits), std::move(tokens));
             }, refill);
         } else {
@@ -507,7 +568,8 @@ void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
 }
 
 void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
-                                   PrefixHistory& history, const Completion& complete, const Refill& refill) const {
+                                   PrefixHistory& history, LogitTransfer& transfer,
+                                   const Completion& complete, const Refill& refill) const {
     const auto prefill_limit = batch_limit("MC_PREFILL_BATCH", 1);
     // Both waves own their requests until completion. Active pointers survive late admission.
     std::array<std::vector<Request>, 2> waves;
@@ -542,13 +604,13 @@ void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::si
             const auto count = std::min(group_limit, active.size() - first);
             std::vector<Request*> group(active.begin() + first, active.begin() + first + count);
             std::vector<int> sampled;
-            Tensor logits = forward_batch(group, sampled);
+            forward_batch(group, sampled, transfer);
             for (std::size_t r = 0; r < group.size(); ++r) {
                 auto& req = *group[r];
                 const int next = sampled[r];
-                std::copy_n(&logits.at(r, 0), mc26::VOCAB_SIZE, &req.logits.at(0, req.generated.size(), 0));
                 req.generated.push_back(next);
                 if (next == mc26::EOS_TOKEN_ID || req.generated.size() == steps) {
+                    transfer.finish();
                     complete(req.slot, std::move(req.logits), std::move(req.generated));
                 } else {
                     if (req.caches.empty()) req.input.push_back(next);
