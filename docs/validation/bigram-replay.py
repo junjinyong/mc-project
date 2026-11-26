@@ -1,9 +1,12 @@
 """Score request-local next-token guesses against a completed model run."""
 import argparse
 import csv
+import random
 import struct
 import sys
 from collections import Counter
+from heapq import heapreplace
+from math import comb
 from pathlib import Path
 from typing import NamedTuple
 
@@ -170,16 +173,51 @@ def summarize_widths(writer, prompts, generated, limit):
                          ",".join(map(str, survivors))])
 
 
+def summarize_batches(writer, prompts, generated, limit, slots):
+    # All requests are ready after prefill. One pass occupies a slot for one round.
+    if slots < 1 or not generated:
+        raise ValueError("Batch replay needs at least one slot and one request")
+    count = len(generated)
+    slots = min(slots, count)
+    trials = 256
+    writer.writerow(["width_cap", "slots", "requests", "max_request_passes",
+                     "requests_at_max", "prob_batch_reaches_max", "permutations",
+                     "mean_rounds_fixed", "mean_rounds_fifo_refill"])
+    for cap in range(1, max(2, limit)):
+        work = [sum(1 for _ in replay_blocks(prompts[i], row, limit, cap)) for i, row in generated]
+        longest = max(work)
+        slow = work.count(longest)
+        probability = 1 - comb(count - slow, slots) / comb(count, slots)
+        rng = random.Random(0)
+        fixed_rounds = refill_rounds = 0
+        for _ in range(trials):
+            queue = rng.sample(work, count)
+            fixed_rounds += sum(max(queue[i:i + slots]) for i in range(0, count, slots))
+            # Assign the queue head to the first slot that becomes free.
+            finish = [0] * slots
+            for duration in queue:
+                heapreplace(finish, finish[0] + duration)
+            refill_rounds += max(finish)
+        writer.writerow([cap, slots, count, longest, slow, f"{probability:.8f}", trials,
+                         f"{fixed_rounds / trials:.5f}", f"{refill_rounds / trials:.5f}"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="an indexed model output or compact transcript")
     parser.add_argument("--inputs", type=Path, default=Path("/mc/project-data/inputs.bin"))
-    parser.add_argument("--width-sweep", action="store_true",
-                        help="replay chained latest-successor drafts at each verification width")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--width-sweep", action="store_true",
+                      help="replay chained latest-successor drafts at each verification width")
+    mode.add_argument("--batch-slots", type=int, metavar="N",
+                      help="compare fixed groups and FIFO refill with N active requests")
     args = parser.parse_args()
     prompts = read_prompts(args.inputs)
     limit, generated = read_generated(args.output)
     writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
+    if args.batch_slots is not None:
+        summarize_batches(writer, prompts, generated, limit, args.batch_slots)
+        return
     if args.width_sweep:
         summarize_widths(writer, prompts, generated, limit)
         return

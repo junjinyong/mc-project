@@ -32,6 +32,16 @@ At cap 3, the predictor issued two guesses in 416 passes. The first matched in 2
 
 Moving from cap 2 to 3 saved 96 passes while adding 231 target positions. In a sum of per-request service costs, cap 3 breaks even if its average time per pass across the actual mix of widths grows by 7.18% (`1433 / 1337 − 1`). The corresponding allowance for cap 4 over cap 3 is 4.62%. From cap 4 all the way to cap 7, the remaining saving was 44 passes for 399 extra target positions. The data support timing caps 3 and 4 before prioritizing longer drafts. These are offline counts for seed 42. Batched GPU time and priority-weighted latency require an online measurement.
 
+## Progress within a batch
+
+Verification can use a different number of positions for each request. For example, two candidates for A and no candidate for B require four packed target rows. A can commit three output tokens while B commits one. The next pass uses each request's own committed KV position. Rows beyond a rejected candidate still cost work in the verification pass and must be discarded. The number of successful guesses becomes known only after verification.
+
+At cap 3, 60 of the 256 sampled requests needed all seven decode passes. For a fixed group of 16 drawn uniformly without replacement, the probability of including at least one such request is `1 − C(196, 16) / C(256, 16) = 98.80%`. With independent progress, faster members can finish early even when the final member needs round seven.
+
+To isolate the cost of leaving slots empty, consider one worker with 16 slots, all 256 requests past prefill and ready, and equal-duration decode rounds. Across 256 random permutations, fixed groups with individual progress took **111.80 rounds** on average. Filling each free slot at the next round from the head of the same queue took **86.99 rounds**. Ordinary decode took 112 rounds under either policy. Neither scheduler uses future hit counts to choose the next request. Real arrivals, mixed prefill, priority, MPI and the varying cost of processing more target rows remain outside this model. [Iteration-level scheduling in Orca](https://www.usenix.org/conference/osdi22/presentation/yu)
+
+The production worker already packs variable-length inputs, tracks each request's KV position, and returns individual results at EOS or the eight-token limit. It dispatches ready requests by priority and then prompt length. Only batches that start below the cap can admit one refill after two forwards. Implementing speculative verification would also require logits at each verified position and a way to discard the rejected KV suffix. [Packed forward and output head](../src/model.cu) · [Per-request cache metadata](../src/layer.cu)
+
 ## Reproduce
 
 Replay the retained 11,284-byte transcript on the login node. It contains the evaluator header, generated token IDs and input-index trailer. The collection pipe discarded FP32 logits as the unmodified evaluator wrote them. The transcript SHA-256 is `65a68bbb899c8b6b43658bf6c35b39765f93ffdc85cc3a00a3cce246b528d943`.
@@ -39,6 +49,7 @@ Replay the retained 11,284-byte transcript on the login node. It contains the ev
 ```sh
 python3 docs/validation/bigram-replay.py obj/validation/bigram/seed42-hjaW0c/tokens.compact
 python3 docs/validation/bigram-replay.py --width-sweep obj/validation/bigram/seed42-hjaW0c/tokens.compact
+python3 docs/validation/bigram-replay.py --batch-slots 16 obj/validation/bigram/seed42-hjaW0c/tokens.compact
 ```
 
 The same script accepts a standard indexed evaluator output. To regenerate a 256-request sample on a fresh checkout, build the frozen implementation on a compute node, then use the launcher from the login node.
