@@ -7,6 +7,12 @@ if [[ -e $dir/src ]]; then echo "Source directory already exists: $dir" >&2; exi
 mkdir -p "$dir"
 d=docs/validation/round-three
 case "$v" in
+    fifo-qo-clean|fifo-acceptance|trace-final)
+        rev=3057fbc
+        if [[ $v == fifo-qo-clean ]]; then rev=382025c; fi
+        git archive "$rev" Makefile src include run.sh | tar -x -C "$dir"
+        if [[ $v == trace-final ]]; then python3 "$d/trace.py" "$dir"; fi
+        ;;
     fifo-join|fifo-join-register|fifo-join-parallel|fifo-register|fifo-parallel|fifo-fused|fifo-join-fused|fifo-parallel-fused|fifo-join-parallel-fused)
         git archive 91c8c66 Makefile src include run.sh | tar -x -C "$dir"
         if [[ $v == fifo-join* ]]; then patch --batch --fuzz=0 -d "$dir" -p1 < "$d/fifo-join.patch"; fi
@@ -19,8 +25,7 @@ case "$v" in
     clock)
         git archive 91c8c66 Makefile src include run.sh | tar -x -C "$dir"
         patch --batch --fuzz=0 -d "$dir" -p1 < "$d/clock.patch"
-        sed '/case "\$label" in/a\        clock-*) exe="$root/clock/main"; MC_PREFIX_CACHE=${label#clock-} ;;' \
-            docs/validation/round-three-run.sh > "$dir/compare.sh"
+        cp docs/validation/round-three-run.sh "$dir/compare.sh"
         ;;
     trace-input|trace-ingress)
         bash docs/validation/prepare-discovery.sh trace-base "$dir"

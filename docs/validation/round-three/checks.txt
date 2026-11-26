@@ -1,0 +1,89 @@
+staged
+PASS packed_decoder: cases=3 elements=49152 max_abs=1.78813934e-07
+
+register
+PASS packed_decoder: cases=3 elements=49152 max_abs=1.78813934e-07
+
+parallel-qo
+PASS packed_decoder: cases=3 elements=49152 max_abs=1.78813934e-07
+
+fp32
+PASS packed_decoder: cases=3 elements=49152 max_abs=1.78813934e-07
+
+small
+PASS moe: cases=3 elements=94208 max_abs=8.64267349e-07
+PASS packed_decoder: cases=3 elements=49152 max_abs=1.78813934e-07
+
+compact
+PASS moe: cases=3 elements=94208 max_abs=8.64267349e-07
+PASS packed_decoder: cases=3 elements=49152 max_abs=1.78813934e-07
+
+fused
+PASS moe: cases=3 elements=94208 max_abs=8.64267349e-07
+PASS packed_decoder: cases=3 elements=49152 max_abs=1.78813934e-07
+
+attention
+PASS attention: cases=3 elements=94208 max_abs=7.15255737e-07
+PASS cached_decoder: cases=2 elements=65536 max_abs=1.78813934e-07
+PASS cached_window: cases=1 elements=4196352 max_abs=1.52587891e-05
+PASS window: cases=1 elements=4196352 max_abs=1.52587891e-05
+
+prefix
+fifo max normalized logit error 1.4652011e-05
+fifo max normalized logit error 1.4652011e-05
+lru max normalized logit error 1.1698157e-05
+PASS cached_decoder: cases=2 elements=65536 max_abs=1.78813934e-07
+PASS packed_decoder: cases=3 elements=49152 max_abs=1.78813934e-07
+PASS cached_window: cases=1 elements=4196352 max_abs=1.52587891e-05
+PASS window: cases=1 elements=4196352 max_abs=1.52587891e-05
+
+combined
+all_early=0 join_count=8 worst_logit_error=1.7124356e-05
+all_early=1 join_count=0 worst_logit_error=1.4349125e-05
+all_early=0 join_count=9 worst_logit_error=1.9490354e-05
+all_early=1 join_count=0 worst_logit_error=1.4349125e-05
+fifo max normalized logit error 1.4652011e-05
+fifo max normalized logit error 1.4652011e-05
+lru max normalized logit error 1.1698157e-05
+PASS moe: cases=3 elements=94208 max_abs=8.64267349e-07
+PASS decoder: cases=3 elements=94208 max_abs=2.38418579e-07
+PASS cached_decoder: cases=2 elements=65536 max_abs=1.78813934e-07
+PASS packed_decoder: cases=3 elements=49152 max_abs=1.78813934e-07
+PASS attention: cases=3 elements=94208 max_abs=7.15255737e-07
+
+clock
+fifo max normalized logit error 1.4652011e-05
+fifo max normalized logit error 1.4652011e-05
+lru max normalized logit error 1.1698157e-05
+clock max normalized logit error 1.4652011e-05
+
+continuous-adaptive
+all_early=0 join_count=8 worst_logit_error=2.1102255e-05
+all_early=1 join_count=0 worst_logit_error=0
+all_early=0 join_count=10 worst_logit_error=2.3318209e-05
+all_early=1 join_count=0 worst_logit_error=0
+
+working build
+PASS matmul: cases=18 elements=57018 max_abs=0
+PASS bias: cases=6 elements=14616 max_abs=0
+PASS add: cases=12 elements=29232 max_abs=0
+PASS silu: cases=6 elements=14616 max_abs=0
+PASS mul: cases=12 elements=29232 max_abs=0
+PASS norm: cases=12 elements=29232 max_abs=2.62260437e-06
+PASS rope: cases=24 elements=285600 max_abs=5.02169132e-06
+PASS rope (CPU fallback): cases=24 elements=285600 max_abs=0
+PASS window: cases=1 elements=4196352 max_abs=1.52587891e-05
+PASS attention: cases=3 elements=94208 max_abs=7.15255737e-07
+PASS attention (CPU fallback): cases=3 elements=94208 max_abs=0
+PASS linear: cases=3 elements=47104 max_abs=0
+PASS mlp: cases=6 elements=131072 max_abs=1.11758709e-07
+PASS route: cases=1 elements=518 max_abs=0
+PASS gather: cases=3 elements=24684 max_abs=0
+PASS combine: cases=3 elements=12342 max_abs=0
+PASS argmax: cases=5 elements=5 max_abs=0
+PASS moe: cases=3 elements=94208 max_abs=8.64267349e-07
+PASS decoder: cases=3 elements=94208 max_abs=2.38418579e-07
+PASS cached_decoder: cases=2 elements=65536 max_abs=1.78813934e-07
+PASS cached_window: cases=1 elements=4196352 max_abs=1.52587891e-05
+PASS packed_decoder: cases=3 elements=49152 max_abs=1.78813934e-07
+PASS decoder (CPU fallback): cases=3 elements=94208 max_abs=0

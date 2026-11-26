@@ -14,9 +14,14 @@ for spec in "$@"; do
     export MC_PREFIX_CACHE=off
     case "$label" in
         off|fifo|lru) exe="$root/prefix/main"; MC_PREFIX_CACHE=$label ;;
+        clock-*) exe="$root/clock/main"; MC_PREFIX_CACHE=${label#clock-} ;;
         trace-prefix-off|trace-prefix-fifo) exe="$root/trace-prefix/main"; MC_PREFIX_CACHE=${label##*-} ;;
+        trace-final) MC_PREFIX_CACHE=fifo ;;
         fifo-*) MC_PREFIX_CACHE=fifo ;;
-        base) exe="$PWD/obj/benchmarks/builds/release-4adcac6/main" ;;
+        base)
+            release="$PWD/obj/benchmarks/builds/release-4adcac6/main"
+            if [[ -x $release ]]; then exe=$release; fi
+            ;;
     esac
     log="$out/$((++index))-$seed-$label.log"
     sha256sum "$exe" > "$log"

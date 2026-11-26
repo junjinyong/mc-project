@@ -14,7 +14,9 @@ cases = [
     ("8b", "base", "attention"), ("8c", "base", "express"), ("9", "fifo", "lru"),
     ("1+5", "fifo", "fifo-join"), ("1+5+2", "fifo-join", "fifo-join-parallel"),
     ("1+5+2+8a", "fifo-join-parallel", "fifo-join-parallel-fused"),
-    ("combined", "base", "fifo-acceptance"), ("join-on-combined", "fifo-parallel-fused", "fifo-acceptance"),
+    ("combined", "base", "fifo-acceptance"),
+    ("QO-on-combined", "fifo-join-fused", "fifo-join-parallel-fused"),
+    ("join-on-combined", "fifo-parallel-fused", "fifo-join-parallel-fused"),
     ("5+6", "continuous", "continuous-adaptive"), ("9-clock", "clock-fifo", "clock-clock"),
     ("clock-vs-lru", "clock-lru", "clock-clock"), ("clean-QO", "fifo", "fifo-qo-clean"),
 ]
@@ -40,7 +42,7 @@ for idea, control, candidate in cases:
             if idea == "1" and job == "100719":  # older FIFO-only binary
                 continue
             a, b = variants[control], variants[candidate]
-            if idea in ("1", "9"):
+            if idea in ("1", "9", "9-clock", "clock-vs-lru"):
                 assert len({r["sha256"] for r in a+b}) == 1
             paired.append((mean_ms(a), mean_ms(b), sum(int(r["mismatches"]) for r in b), job))
         if not paired:
@@ -48,5 +50,5 @@ for idea, control, candidate in cases:
         a, b, errors, jobs = zip(*paired)
         deltas = [x-y for x,y in zip(a,b)]
         figures = [statistics.mean(a), statistics.mean(b), statistics.mean(deltas), min(deltas), max(deltas)]
-        writer.writerow([idea, control, candidate, seed, len(paired), *(f"{v:.4f}" for v in figures),
+        writer.writerow([idea, control, candidate, seed, len(paired), *(f"{v:.6f}" for v in figures),
                          sum(errors), ",".join(jobs)])

@@ -1,10 +1,16 @@
+Paired, seed 42, continuous admission
 obj/validation/round-three/runs/100842/1-42-trace-base E2E 146.462958 before assignment 34.189 service 112.274 initial prefill 32.788 restored 0
+weighted forward wall ms 105.23 remaining assigned ms 7.044
+joined at step 2 False batches 140 incumbent-weighted step1/step2 ms 10.702 10.287
 worker 0 requests 142 urgent 6 mean batch 8.88 fraction assigned 0.941 service ms 114.537
 worker peers requests 882 urgent 64 mean batch 7.11 fraction assigned 0.962 service ms 111.936
 priority 1 requests 456 visible-to-assigned ms 77.482
 priority 2 requests 498 visible-to-assigned ms 13.362
 priority urgent requests 70 visible-to-assigned ms 0.029
-obj/validation/round-three/runs/100842/2-42-trace-continuous E2E 148.508138 before assignment 34.844 service 113.664 initial prefill 31.274 restored 0
+obj/validation/round-three/runs/100842/2-42-trace-continuous E2E 148.508138 before assignment 34.844 service 113.664 initial prefill 29.109 restored 0
+weighted forward wall ms 105.492 remaining assigned ms 8.173
+joined at step 2 False batches 78 incumbent-weighted step1/step2 ms 11.012 10.554
+joined at step 2 True batches 45 incumbent-weighted step1/step2 ms 8.607 15.154
 worker 0 requests 122 urgent 4 mean batch 7.62 fraction assigned 0.944 service ms 113.878
 worker peers requests 902 urgent 66 mean batch 8.43 fraction assigned 0.972 service ms 113.641
 priority 1 requests 456 visible-to-assigned ms 83.896
@@ -15,13 +21,43 @@ incumbents requests 116 weighted latency saved -13.631 service saved -12.463
 other requests 777 weighted latency saved -2.51 service saved -0.962
 urgent requests 70 weighted latency saved -2.834 service saved 0.052
 all requests 1024 weighted latency saved -2.045 service saved -1.39
+
+Paired, seed 73, continuous admission
+obj/validation/round-three/runs/100867/2-73-trace-base E2E 150.005466 before assignment 35.976 service 114.03 initial prefill 34.362 restored 0
+weighted forward wall ms 106.961 remaining assigned ms 7.069
+joined at step 2 False batches 140 incumbent-weighted step1/step2 ms 10.504 10.284
+worker 0 requests 136 urgent 2 mean batch 7.56 fraction assigned 0.966 service ms 112.079
+worker peers requests 888 urgent 63 mean batch 7.28 fraction assigned 0.965 service ms 114.288
+priority 1 requests 435 visible-to-assigned ms 73.841
+priority 2 requests 524 visible-to-assigned ms 7.658
+priority urgent requests 65 visible-to-assigned ms 0.046
+obj/validation/round-three/runs/100867/1-73-trace-continuous E2E 151.321865 before assignment 37.205 service 114.116 initial prefill 27.082 restored 0
+weighted forward wall ms 105.343 remaining assigned ms 8.774
+joined at step 2 False batches 79 incumbent-weighted step1/step2 ms 10.695 10.41
+joined at step 2 True batches 41 incumbent-weighted step1/step2 ms 8.96 18.65
+worker 0 requests 120 urgent 19 mean batch 8.0 fraction assigned 0.935 service ms 114.154
+worker peers requests 904 urgent 46 mean batch 8.61 fraction assigned 0.959 service ms 114.11
+priority 1 requests 435 visible-to-assigned ms 62.728
+priority 2 requests 524 visible-to-assigned ms 12.665
+priority urgent requests 65 visible-to-assigned ms 0.366
+new requests 191 weighted latency saved 29.419 service saved 7.943
+incumbents requests 105 weighted latency saved 3.67 service saved -7.755
+other requests 728 weighted latency saved -10.726 service saved -1.145
+urgent requests 65 weighted latency saved 2.698 service saved 3.925
+all requests 1024 weighted latency saved -1.316 service saved -0.087
+
+Paired, seed 42, dedicated urgent worker
 obj/validation/round-three/runs/100842/1-42-trace-base E2E 146.462958 before assignment 34.189 service 112.274 initial prefill 32.788 restored 0
+weighted forward wall ms 105.23 remaining assigned ms 7.044
+joined at step 2 False batches 140 incumbent-weighted step1/step2 ms 10.702 10.287
 worker 0 requests 142 urgent 6 mean batch 8.88 fraction assigned 0.941 service ms 114.537
 worker peers requests 882 urgent 64 mean batch 7.11 fraction assigned 0.962 service ms 111.936
 priority 1 requests 456 visible-to-assigned ms 77.482
 priority 2 requests 498 visible-to-assigned ms 13.362
 priority urgent requests 70 visible-to-assigned ms 0.029
 obj/validation/round-three/runs/100842/3-42-trace-express E2E 151.050411 before assignment 38.918 service 112.132 initial prefill 33.078 restored 0
+weighted forward wall ms 105.007 remaining assigned ms 7.125
+joined at step 2 False batches 136 incumbent-weighted step1/step2 ms 10.579 10.194
 worker 0 requests 111 urgent 14 mean batch 7.93 fraction assigned 0.801 service ms 96.261
 worker peers requests 913 urgent 56 mean batch 7.48 fraction assigned 0.963 service ms 114.439
 priority 1 requests 456 visible-to-assigned ms 79.318
@@ -30,50 +66,90 @@ priority urgent requests 70 visible-to-assigned ms 0.068
 other requests 1024 weighted latency saved -4.587 service saved 0.142
 urgent requests 70 weighted latency saved 2.282 service saved 5.289
 all requests 1024 weighted latency saved -4.587 service saved 0.142
-obj/validation/round-three/runs/100855/1-73-trace-base E2E 166.41598 before assignment 42.902 service 123.514 initial prefill 34.369 restored 0
-worker 0 requests 123 urgent 17 mean batch 7.69 fraction assigned 0.956 service ms 125.253
-worker peers requests 901 urgent 48 mean batch 8.58 fraction assigned 0.968 service ms 123.254
-priority 1 requests 435 visible-to-assigned ms 104.105
-priority 2 requests 524 visible-to-assigned ms 12.796
-priority urgent requests 65 visible-to-assigned ms 0.042
-obj/validation/round-three/runs/100845/1-73-trace-continuous E2E 146.379873 before assignment 34.41 service 111.97 initial prefill 29.78 restored 0
-worker 0 requests 129 urgent 8 mean batch 8.06 fraction assigned 0.971 service ms 107.555
-worker peers requests 895 urgent 57 mean batch 8.36 fraction assigned 0.964 service ms 112.595
-priority 1 requests 435 visible-to-assigned ms 62.597
-priority 2 requests 524 visible-to-assigned ms 14.294
-priority urgent requests 65 visible-to-assigned ms 0.029
-new requests 191 weighted latency saved 34.917 service saved 19.95
-incumbents requests 139 weighted latency saved 30.463 service saved 9.493
-other requests 694 weighted latency saved 13.042 service saved 9.059
-urgent requests 65 weighted latency saved 8.097 service saved 10.256
-all requests 1024 weighted latency saved 20.036 service saved 11.544
-obj/validation/round-three/runs/100855/1-73-trace-base E2E 166.41598 before assignment 42.902 service 123.514 initial prefill 34.369 restored 0
-worker 0 requests 123 urgent 17 mean batch 7.69 fraction assigned 0.956 service ms 125.253
-worker peers requests 901 urgent 48 mean batch 8.58 fraction assigned 0.968 service ms 123.254
-priority 1 requests 435 visible-to-assigned ms 104.105
-priority 2 requests 524 visible-to-assigned ms 12.796
-priority urgent requests 65 visible-to-assigned ms 0.042
+
+Separate allocations, seed 73, adaptive cap
+obj/validation/round-three/runs/100867/2-73-trace-base E2E 150.005466 before assignment 35.976 service 114.03 initial prefill 34.362 restored 0
+weighted forward wall ms 106.961 remaining assigned ms 7.069
+joined at step 2 False batches 140 incumbent-weighted step1/step2 ms 10.504 10.284
+worker 0 requests 136 urgent 2 mean batch 7.56 fraction assigned 0.966 service ms 112.079
+worker peers requests 888 urgent 63 mean batch 7.28 fraction assigned 0.965 service ms 114.288
+priority 1 requests 435 visible-to-assigned ms 73.841
+priority 2 requests 524 visible-to-assigned ms 7.658
+priority urgent requests 65 visible-to-assigned ms 0.046
 obj/validation/round-three/runs/100845/2-73-trace-adaptive E2E 151.196991 before assignment 37.884 service 113.313 initial prefill 33.341 restored 0
+weighted forward wall ms 105.765 remaining assigned ms 7.548
+joined at step 2 False batches 137 incumbent-weighted step1/step2 ms 10.827 10.228
 worker 0 requests 126 urgent 6 mean batch 7.0 fraction assigned 0.959 service ms 113.074
 worker peers requests 898 urgent 59 mean batch 7.55 fraction assigned 0.968 service ms 113.346
 priority 1 requests 435 visible-to-assigned ms 80.91
 priority 2 requests 524 visible-to-assigned ms 12.066
 priority urgent requests 65 visible-to-assigned ms 0.038
-other requests 1024 weighted latency saved 15.219 service saved 10.201
-urgent requests 65 weighted latency saved 2.34 service saved 7.045
-all requests 1024 weighted latency saved 15.219 service saved 10.201
-obj/validation/round-three/runs/100855/1-73-trace-base E2E 166.41598 before assignment 42.902 service 123.514 initial prefill 34.369 restored 0
-worker 0 requests 123 urgent 17 mean batch 7.69 fraction assigned 0.956 service ms 125.253
-worker peers requests 901 urgent 48 mean batch 8.58 fraction assigned 0.968 service ms 123.254
-priority 1 requests 435 visible-to-assigned ms 104.105
-priority 2 requests 524 visible-to-assigned ms 12.796
-priority urgent requests 65 visible-to-assigned ms 0.042
+other requests 1024 weighted latency saved -1.192 service saved 0.717
+urgent requests 65 weighted latency saved 3.196 service saved 1.55
+all requests 1024 weighted latency saved -1.192 service saved 0.717
+
+Separate allocations, seed 73, dedicated urgent worker
+obj/validation/round-three/runs/100867/2-73-trace-base E2E 150.005466 before assignment 35.976 service 114.03 initial prefill 34.362 restored 0
+weighted forward wall ms 106.961 remaining assigned ms 7.069
+joined at step 2 False batches 140 incumbent-weighted step1/step2 ms 10.504 10.284
+worker 0 requests 136 urgent 2 mean batch 7.56 fraction assigned 0.966 service ms 112.079
+worker peers requests 888 urgent 63 mean batch 7.28 fraction assigned 0.965 service ms 114.288
+priority 1 requests 435 visible-to-assigned ms 73.841
+priority 2 requests 524 visible-to-assigned ms 7.658
+priority urgent requests 65 visible-to-assigned ms 0.046
 obj/validation/round-three/runs/100845/3-73-trace-express E2E 153.177895 before assignment 38.834 service 114.344 initial prefill 33.435 restored 0
+weighted forward wall ms 106.11 remaining assigned ms 8.234
+joined at step 2 False batches 133 incumbent-weighted step1/step2 ms 10.738 10.274
 worker 0 requests 118 urgent 13 mean batch 9.08 fraction assigned 0.795 service ms 104.081
 worker peers requests 906 urgent 52 mean batch 7.55 fraction assigned 0.947 service ms 115.811
 priority 1 requests 435 visible-to-assigned ms 81.883
 priority 2 requests 524 visible-to-assigned ms 7.713
 priority urgent requests 65 visible-to-assigned ms 0.839
-other requests 1024 weighted latency saved 13.238 service saved 9.171
-urgent requests 65 weighted latency saved 4.421 service saved 10.299
-all requests 1024 weighted latency saved 13.238 service saved 9.171
+other requests 1024 weighted latency saved -3.172 service saved -0.314
+urgent requests 65 weighted latency saved 5.277 service saved 4.804
+all requests 1024 weighted latency saved -3.172 service saved -0.314
+
+Separate allocations, seed 73, identical original trace binary
+obj/validation/round-three/runs/100855/1-73-trace-base E2E 166.41598 before assignment 42.902 service 123.514 initial prefill 34.369 restored 0
+weighted forward wall ms 108.799 remaining assigned ms 14.715
+joined at step 2 False batches 121 incumbent-weighted step1/step2 ms 10.795 10.512
+worker 0 requests 123 urgent 17 mean batch 7.69 fraction assigned 0.956 service ms 125.253
+worker peers requests 901 urgent 48 mean batch 8.58 fraction assigned 0.968 service ms 123.254
+priority 1 requests 435 visible-to-assigned ms 104.105
+priority 2 requests 524 visible-to-assigned ms 12.796
+priority urgent requests 65 visible-to-assigned ms 0.042
+obj/validation/round-three/runs/100867/2-73-trace-base E2E 150.005466 before assignment 35.976 service 114.03 initial prefill 34.362 restored 0
+weighted forward wall ms 106.961 remaining assigned ms 7.069
+joined at step 2 False batches 140 incumbent-weighted step1/step2 ms 10.504 10.284
+worker 0 requests 136 urgent 2 mean batch 7.56 fraction assigned 0.966 service ms 112.079
+worker peers requests 888 urgent 63 mean batch 7.28 fraction assigned 0.965 service ms 114.288
+priority 1 requests 435 visible-to-assigned ms 73.841
+priority 2 requests 524 visible-to-assigned ms 7.658
+priority urgent requests 65 visible-to-assigned ms 0.046
+other requests 1024 weighted latency saved 16.411 service saved 9.484
+urgent requests 65 weighted latency saved -0.856 service saved 5.494
+all requests 1024 weighted latency saved 16.411 service saved 9.484
+
+Separate allocations, seed 73, frozen combined trace against original
+obj/validation/round-three/runs/100867/2-73-trace-base E2E 150.005466 before assignment 35.976 service 114.03 initial prefill 34.362 restored 0
+weighted forward wall ms 106.961 remaining assigned ms 7.069
+joined at step 2 False batches 140 incumbent-weighted step1/step2 ms 10.504 10.284
+worker 0 requests 136 urgent 2 mean batch 7.56 fraction assigned 0.966 service ms 112.079
+worker peers requests 888 urgent 63 mean batch 7.28 fraction assigned 0.965 service ms 114.288
+priority 1 requests 435 visible-to-assigned ms 73.841
+priority 2 requests 524 visible-to-assigned ms 7.658
+priority urgent requests 65 visible-to-assigned ms 0.046
+obj/validation/round-three/runs/100901/1-73-trace-final E2E 137.965604 before assignment 30.966 service 107.0 initial prefill 21.098 restored 2764
+weighted forward wall ms 98.582 remaining assigned ms 8.417
+joined at step 2 False batches 72 incumbent-weighted step1/step2 ms 10.051 10.278
+joined at step 2 True batches 56 incumbent-weighted step1/step2 ms 8.92 17.173
+worker 0 requests 118 urgent 6 mean batch 6.94 fraction assigned 0.943 service ms 102.354
+worker peers requests 906 urgent 59 mean batch 8.16 fraction assigned 0.965 service ms 107.608
+priority 1 requests 435 visible-to-assigned ms 52.162
+priority 2 requests 524 visible-to-assigned ms 11.782
+priority urgent requests 65 visible-to-assigned ms 0.133
+new requests 234 weighted latency saved 30.743 service saved 10.713
+incumbents requests 193 weighted latency saved 13.87 service saved -3.144
+other requests 597 weighted latency saved 3.909 service saved 8.521
+urgent requests 65 weighted latency saved 9.682 service saved 6.993
+all requests 1024 weighted latency saved 12.04 service saved 7.03

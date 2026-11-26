@@ -12,6 +12,7 @@ def measure(directory):
     req=collections.defaultdict(dict)
     batch=collections.defaultdict(lambda: {"members": [], "joins": [], "phases":collections.Counter()})
     restored=0
+    request_steps=0
     for file in sorted(directory.glob("rank-*.tsv")):
         starts={}
         for line in file.read_text().splitlines():
@@ -30,7 +31,9 @@ def measure(directory):
                 req[a].update(batch=key,assigned=t,late=kind=="join")
                 batch[key]["members"].append(a)
                 if kind=="join": batch[key]["joins"].append(a)
-            if kind=="begin": starts[key,a]=t
+            if kind=="begin":
+                starts[key,a]=t
+                request_steps+=c
             if kind=="end": batch[key]["phases"][a]+=t-starts[key,a]
             if kind=="reuse": restored+=c
     assert len(req)==1024 and all({"submit","assigned","priority","visible"}<=r.keys() for r in req.values())
@@ -44,6 +47,12 @@ def measure(directory):
     for r in req.values(): r["finish"]=r["submit"]-origin
     print(directory, "E2E",metric,"before assignment",round(metric-service,3),
           "service",round(service,3),"initial prefill",round(prefill,3),"restored",restored)
+    if request_steps == 8*len(req):
+        def forward_ms(r):
+            first = 2 if r["late"] else 0
+            return sum(batch[r["batch"]]["phases"][step] for step in range(first,first+8))
+        forward = avg(forward_ms)
+        print("weighted forward wall ms",round(forward,3),"remaining assigned ms",round(service-forward,3))
     for admitted in (False, True):
         groups = [g for g in batch.values() if bool(g["joins"]) == admitted and 2 in g["phases"]]
         if not groups: continue
