@@ -14,12 +14,31 @@ Prefill supplies token 1. On a hit, the replay commits both the verified token a
 
 Across requests, the replay took **1,433 decode steps versus 1,792** in the original traces, a **20.0% reduction**. Of the 256 requests, 196 saved at least one step. The 1,433 comprise 873 ordinary steps and 560 two-position verifications. Assuming constant ordinary step time and negligible lookup cost on abstention, the break-even cost of a proposal including verification is `(1792 − 873) / 560 = 1.641` times an ordinary step. This counts request-level work. GPU batch composition, CUDA Graph coverage, logit transfers and queueing determine actual weighted latency. The verifier's runtime and its eight-GPU E2E are unmeasured. The specification asks students to clarify ambiguous changes to model or program logic. [Project, p. 29](2026MC-Fall-Project.pdf#page=29)
 
+## Longer drafts
+
+The same 256 saved outputs support a replay at every feasible width. Width is the maximum number of target positions in one pass, including the correction or bonus position. For a three-position pass the bigram proposes up to two tokens. Each candidate conditions on the already confirmed history and the guesses earlier in this block. Drafting stops on abstention, a proposed EOS or the remaining output budget. The target commits the matching prefix and its own next token, stopping at EOS. The count of target positions includes rows spent on rejected guesses.
+
+| Maximum positions | Draft tokens | Passes across requests | Mean passes per request | Fewer passes vs. ordinary decode | Target positions processed |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | 1,792 | 7.00 | 0.0% | 1,792 |
+| 2 | 1 | 1,433 | 5.60 | 20.0% | 1,993 |
+| 3 | 2 | 1,337 | 5.22 | 25.4% | 2,224 |
+| 4 | 3 | 1,278 | 4.99 | 28.7% | 2,369 |
+| 5 | 4 | 1,261 | 4.93 | 29.6% | 2,555 |
+| 6 | 5 | 1,244 | 4.86 | 30.6% | 2,710 |
+| 7 | 6 | 1,234 | 4.82 | 31.1% | 2,768 |
+
+At cap 3, the predictor issued two guesses in 416 passes. The first matched in 259, and both matched in 172 (41.3% of the 416). Conditional on the first match, the second matched 66.4% of the time. At cap 4, the predictor issued three guesses in 296 passes. The first two matched in 129 and all three matched in 93 (31.4% of the 296). The conditional third-token match rate was 72.1%. Each denominator uses full-width proposals from that cap's own replay.
+
+Moving from cap 2 to 3 saved 96 passes while adding 231 target positions. In a sum of per-request service costs, cap 3 breaks even if its average time per pass across the actual mix of widths grows by 7.18% (`1433 / 1337 − 1`). The corresponding allowance for cap 4 over cap 3 is 4.62%. From cap 4 all the way to cap 7, the remaining saving was 44 passes for 399 extra target positions. The data support timing caps 3 and 4 before prioritizing longer drafts. These are offline counts for seed 42. Batched GPU time and priority-weighted latency require an online measurement.
+
 ## Reproduce
 
 Replay the retained 11,284-byte transcript on the login node. It contains the evaluator header, generated token IDs and input-index trailer. The collection pipe discarded FP32 logits as the unmodified evaluator wrote them. The transcript SHA-256 is `65a68bbb899c8b6b43658bf6c35b39765f93ffdc85cc3a00a3cce246b528d943`.
 
 ```sh
 python3 docs/validation/bigram-replay.py obj/validation/bigram/seed42-hjaW0c/tokens.compact
+python3 docs/validation/bigram-replay.py --width-sweep obj/validation/bigram/seed42-hjaW0c/tokens.compact
 ```
 
 The same script accepts a standard indexed evaluator output. To regenerate a 256-request sample on a fresh checkout, build the frozen implementation on a compute node, then use the launcher from the login node.

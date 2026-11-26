@@ -61,20 +61,23 @@ class Guess(NamedTuple):
     correct_pair_in_prompt: bool
 
 
+def predict(context, policy):
+    successors = [b for a, b in zip(context, context[1:]) if a == context[-1]]
+    if not successors:
+        return None, successors
+    if policy == "latest":
+        return successors[-1], successors
+    # In a frequency tie the most recent transition wins.
+    return Counter(reversed(successors)).most_common(1)[0][0], successors
+
+
 def score_request(prompt, generated, policy):
     # Prefill already produced generated[0]. Make each guess before revealing its label.
     context = [*prompt, generated[0]]
     prompt_pairs = set(zip(prompt, prompt[1:]))
     steps = []
     for actual in generated[1:]:
-        successors = [b for a, b in zip(context, context[1:]) if a == context[-1]]
-        candidate = None
-        if successors:
-            if policy == "latest":
-                candidate = successors[-1]
-            else:
-                # In a frequency tie the most recent transition wins.
-                candidate = Counter(reversed(successors)).most_common(1)[0][0]
+        candidate, successors = predict(context, policy)
         correct = candidate == actual
         steps.append(Guess(candidate is not None, correct, actual in successors,
                            correct and (context[-1], candidate) in prompt_pairs))
@@ -114,14 +117,72 @@ def summarize(writer, policy, traces, limit):
                          sum(e.correct_pair_in_prompt for e in events), *extra])
 
 
+def draft_block(confirmed, count):
+    context = list(confirmed)
+    draft = []
+    for _ in range(count):
+        token, _ = predict(context, "latest")
+        if token is None:
+            break
+        draft.append(token)
+        if token == 32000:  # mc26::EOS_TOKEN_ID in include/config.h
+            break
+        context.append(token)
+    return draft
+
+
+def replay_blocks(prompt, generated, limit, width):
+    confirmed = [*prompt, generated[0]]
+    pos = 1
+    while pos < len(generated):
+        # Reserve a position for the target's correction or bonus token.
+        count = min(width - 1, limit - pos - 1)
+        draft = draft_block(confirmed, count)
+        accepted = 0
+        for guess, actual in zip(draft, generated[pos:]):
+            if guess != actual:
+                break
+            accepted += 1
+        yield len(draft) + 1, accepted
+        end = min(pos + accepted + 1, len(generated))
+        confirmed.extend(generated[pos:end])
+        pos = end
+
+
+def summarize_widths(writer, prompts, generated, limit):
+    writer.writerow(["width_cap", "requests", "ordinary_decode_steps", "verification_passes",
+                     "target_positions", "passes_by_actual_width", "full_width_prefix_survivors"])
+    baseline = sum(len(row) - 1 for _, row in generated)
+    for cap in range(1, max(2, limit)):
+        widths = Counter()
+        full_width_matches = Counter()
+        for index, row in generated:
+            for width, accepted in replay_blocks(prompts[index], row, limit, cap):
+                widths[width] += 1
+                if width == cap:
+                    full_width_matches[accepted] += 1
+        # Depth zero counts every full-width proposal, depth k requires k leading matches.
+        survivors = [sum(n for accepted, n in full_width_matches.items() if accepted >= k)
+                     for k in range(cap)]
+        writer.writerow([cap, len(generated), baseline, sum(widths.values()),
+                         sum(width * n for width, n in widths.items()),
+                         ",".join(str(widths[w]) for w in range(1, cap + 1)),
+                         ",".join(map(str, survivors))])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="an indexed model output or compact transcript")
     parser.add_argument("--inputs", type=Path, default=Path("/mc/project-data/inputs.bin"))
+    parser.add_argument("--width-sweep", action="store_true",
+                        help="replay chained latest-successor drafts at each verification width")
     args = parser.parse_args()
     prompts = read_prompts(args.inputs)
     limit, generated = read_generated(args.output)
     writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
+    if args.width_sweep:
+        summarize_widths(writer, prompts, generated, limit)
+        return
     writer.writerow(["policy", "population", "requests", "baseline_decode_steps", "opportunities",
                      "proposals", "hits", "any_seen_successor_hits", "hits_with_pair_in_prompt",
                      "replay_decode_steps", "bonus_tokens", "requests_with_bonus"])
