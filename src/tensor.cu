@@ -440,7 +440,7 @@ void gather_device(const float* source, std::size_t source_rows, std::size_t wid
     cuda_ops::DeviceBuffer<std::size_t> indices(ids.size());
     indices.upload(ids.data());
     const auto count = ids.size() * width;
-    gather_kernel<<<(count+threads-1)/threads,threads>>>(source, indices.get(), output, count, width);
+    gather_kernel<<<(count+threads-1)/threads,threads,0,cuda_ops::forward_stream()>>>(source, indices.get(), output, count, width);
 }
 
 Tensor gather_rows(TensorInput source, const std::vector<std::size_t>& ids) {
@@ -468,7 +468,7 @@ Tensor gather_rows(TensorInput source, const std::vector<std::size_t>& ids) {
 }
 
 void argmax_device(const float* logits, int width, int* output, std::size_t rows) {
-    argmax_kernel<<<rows,threads>>>(logits, width, output);
+    argmax_kernel<<<rows,threads,0,cuda_ops::forward_stream()>>>(logits, width, output);
     cuda_ops::check(cudaGetLastError(), "batched argmax");
 }
 

@@ -66,10 +66,22 @@ public:
     }
     T* get() const { return ptr_; }
     void upload(const T* host) const {
-        if (count_) check(cudaMemcpy(ptr_, host, count_ * sizeof(T), cudaMemcpyHostToDevice), "upload");
+        if (!count_) return;
+        if (const auto stream = forward_stream()) {
+            check(cudaMemcpyAsync(ptr_, host, count_ * sizeof(T), cudaMemcpyHostToDevice, stream), "upload");
+            check(cudaStreamSynchronize(stream), "release host source");
+        } else {
+            check(cudaMemcpy(ptr_, host, count_ * sizeof(T), cudaMemcpyHostToDevice), "upload");
+        }
     }
     void download(T* host) const {
-        if (count_) check(cudaMemcpy(host, ptr_, count_ * sizeof(T), cudaMemcpyDeviceToHost), "download");
+        if (!count_) return;
+        if (const auto stream = forward_stream()) {
+            check(cudaMemcpyAsync(host, ptr_, count_ * sizeof(T), cudaMemcpyDeviceToHost, stream), "download");
+            check(cudaStreamSynchronize(stream), "wait for host result");
+        } else {
+            check(cudaMemcpy(host, ptr_, count_ * sizeof(T), cudaMemcpyDeviceToHost), "download");
+        }
     }
 private:
     T* ptr_ = nullptr;

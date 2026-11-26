@@ -8,6 +8,8 @@
 #include <mpi.h>
 #include <algorithm>
 #include <charconv>
+#include <chrono>
+#include <thread>
 #include <cstdlib>
 #include <cstring>
 #include <future>
@@ -192,11 +194,11 @@ public:
             cuda_ops::check(status,"instantiate decoder graph");
         }
         const auto bytes=rows*mc26::HIDDEN_SIZE*sizeof(float);
-        cuda_ops::check(cudaMemcpyAsync(s.hidden.get(),hidden,bytes,cudaMemcpyDeviceToDevice),"stage decoder state");
+        cuda_ops::check(cudaMemcpyAsync(s.hidden.get(),hidden,bytes,cudaMemcpyDeviceToDevice,cuda_ops::forward_stream()),"stage decoder state");
         cuda_ops::check(cudaMemcpyAsync(s.metadata.get(),metadata,rows*layers.size()*sizeof(CacheRow),
-                                       cudaMemcpyDeviceToDevice),"stage decoder cache positions");
-        cuda_ops::check(cudaGraphLaunch(plans_[rows],nullptr),"launch decoder graph");
-        cuda_ops::check(cudaMemcpyAsync(hidden,s.hidden.get(),bytes,cudaMemcpyDeviceToDevice),"return decoder state");
+                                       cudaMemcpyDeviceToDevice,cuda_ops::forward_stream()),"stage decoder cache positions");
+        cuda_ops::check(cudaGraphLaunch(plans_[rows],cuda_ops::forward_stream()),"launch decoder graph");
+        cuda_ops::check(cudaMemcpyAsync(hidden,s.hidden.get(),bytes,cudaMemcpyDeviceToDevice,cuda_ops::forward_stream()),"return decoder state");
         return true;
     }
 };
@@ -287,7 +289,7 @@ struct PhiTinyMoEModel::PrefixHistory {
         // Keep the grid within the CUDA y-dimension limit even with large custom batch caps.
         for (std::size_t first = 0; first < copies.size(); first += 65535) {
             const auto count = std::min<std::size_t>(65535, copies.size() - first);
-            copy_prefix_kv<<<dim3(max_prompt, count), 256>>>(device.get() + first);
+            copy_prefix_kv<<<dim3(max_prompt, count), 256, 0, cuda_ops::forward_stream()>>>(device.get() + first);
             cuda_ops::check(cudaGetLastError(), "restore prompt KV");
         }
     }
@@ -409,9 +411,19 @@ struct PhiTinyMoEModel::ReadyQueue {
     // preserves arrival order among requests of equal priority and length.
     std::map<std::pair<int, std::size_t>, std::deque<Prompt>> ready;
     std::mutex mutex;
+    const int worker_count;
+    std::atomic<int> busy{0};
+    std::atomic<bool> local_decoding{false}, finished{false};
+
+    explicit ReadyQueue(int workers) : worker_count(workers) {}
+
+    bool urgent_window() const {
+        return local_decoding.load(std::memory_order_acquire) &&
+               busy.load(std::memory_order_relaxed) == worker_count;
+    }
 
     bool take(std::size_t limit, std::vector<std::vector<int>>& inputs, std::vector<std::size_t>& ids,
-              bool nonblocking = false) {
+              bool nonblocking = false, bool urgent_only = false) {
         inputs.clear();
         ids.clear();
         std::unique_lock<std::mutex> lock(mutex, std::defer_lock);
@@ -420,6 +432,7 @@ struct PhiTinyMoEModel::ReadyQueue {
         } else {
             lock.lock();
         }
+        if (urgent_only && !urgent_window()) return false;
         const std::size_t pending = online_pending_requests();
         if (pending || (!nonblocking && ready.empty())) {
             std::vector<std::vector<int>> arrivals;
@@ -431,6 +444,7 @@ struct PhiTinyMoEModel::ReadyQueue {
         }
         while (!ready.empty() && ids.size() < limit) {
             auto first = ready.begin();
+            if (urgent_only && -first->first.first < 5) break;
             auto& bucket = first->second;
             ids.push_back(bucket.front().id);
             inputs.push_back(std::move(bucket.front().tokens));
@@ -446,6 +460,11 @@ void PhiTinyMoEModel::serve_queue(ReadyQueue& queue, int worker, std::size_t ste
     std::vector<std::vector<int>> inputs;
     std::vector<std::size_t> ids;
     while (queue.take(limit, inputs, ids)) {
+        struct Occupied {
+            std::atomic<int>& count;
+            explicit Occupied(std::atomic<int>& n) : count(n) { count.fetch_add(1, std::memory_order_relaxed); }
+            ~Occupied() { count.fetch_sub(1, std::memory_order_relaxed); }
+        } occupied(queue.busy);
         const bool may_refill = can_refill(inputs.size(), limit, steps);
         if (worker == 0) {
             Refill refill;
@@ -458,7 +477,7 @@ void PhiTinyMoEModel::serve_queue(ReadyQueue& queue, int worker, std::size_t ste
             };
             decode_batch(std::move(inputs), steps, history, [&](std::size_t slot, Tensor&& logits, std::vector<int>&& tokens) {
                 submit_result(ids[slot], std::move(logits), std::move(tokens));
-            }, refill);
+            }, refill, &queue.local_decoding);
         } else {
             send_prompts(worker, inputs);
             // Original results may arrive before or after the credit. Receive the two streams independently.
@@ -480,6 +499,30 @@ void PhiTinyMoEModel::serve_queue(ReadyQueue& queue, int worker, std::size_t ste
     if (worker != 0) send_prompts(worker, {});
 }
 
+void PhiTinyMoEModel::serve_urgent(ReadyQueue& queue, int device, std::size_t steps, std::size_t limit) const {
+    cuda_ops::check(cudaSetDevice(device), "bind urgent lane");
+    struct Lane {
+        cudaStream_t stream{};
+        Lane() { cuda_ops::check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create urgent stream"); }
+        ~Lane() { cudaStreamDestroy(stream); }
+    } lane;
+    // Each lane owns graph plans, scratch and prefix history. Only the model weights are shared.
+    cuda_ops::ScratchFrame frame(nullptr, 0, lane.stream);
+    DecodeGraphs graphs(limit);
+    PrefixHistory history;
+    std::vector<std::vector<int>> inputs;
+    std::vector<std::size_t> ids;
+    while (!queue.finished.load(std::memory_order_acquire)) {
+        if (queue.urgent_window() && queue.take(std::min<std::size_t>(limit, 2), inputs, ids, true, true)) {
+            decode_batch(std::move(inputs), steps, history, [&](std::size_t slot, Tensor&& out, std::vector<int>&& tokens) {
+                submit_result(ids[slot], std::move(out), std::move(tokens));
+            });
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(250));
+        }
+    }
+}
+
 void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
     if (!max_new_tokens) throw std::invalid_argument("max_new_tokens must be positive");
     int rank, size;
@@ -489,17 +532,31 @@ void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
     DecodeGraphs graphs(limit);
     if (rank != 0) return serve_remote(max_new_tokens);
 
-    ReadyQueue queue;
+    ReadyQueue queue(size);
+    std::future<void> urgent;
+    if (cuda_ops::available()) {
+        int device;
+        cuda_ops::check(cudaGetDevice(&device), "identify urgent GPU");
+        urgent = std::async(std::launch::async, &PhiTinyMoEModel::serve_urgent,
+                            this, std::ref(queue), device, max_new_tokens, limit);
+    }
     std::vector<std::future<void>> dispatchers;
+    struct Stop {
+        std::atomic<bool>& flag;
+        ~Stop() { flag.store(true, std::memory_order_release); }
+    } stop{queue.finished};
     for (int peer = 1; peer < size; ++peer)
         dispatchers.emplace_back(std::async(std::launch::async, &PhiTinyMoEModel::serve_queue,
                                             this, std::ref(queue), peer, max_new_tokens, limit));
     serve_queue(queue, 0, max_new_tokens, limit);
     for (auto& dispatcher : dispatchers) dispatcher.get();
+    queue.finished.store(true, std::memory_order_release);
+    if (urgent.valid()) urgent.get();
 }
 
 void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
-                                   PrefixHistory& history, const Completion& complete, const Refill& refill) const {
+                                   PrefixHistory& history, const Completion& complete, const Refill& refill,
+                                   std::atomic<bool>* decoding) const {
     const auto prefill_limit = batch_limit("MC_PREFILL_BATCH", 1);
     // Both waves own their requests until completion. Active pointers survive late admission.
     std::array<std::vector<Request>, 2> waves;
@@ -534,7 +591,11 @@ void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::si
             const auto count = std::min(group_limit, active.size() - first);
             std::vector<Request*> group(active.begin() + first, active.begin() + first + count);
             std::vector<int> sampled;
+            const bool pure_decode = decoding && std::all_of(group.begin(), group.end(),
+                [](const Request* r) { return !r->generated.empty() && r->input.size() == 1; });
+            if (pure_decode) decoding->store(true, std::memory_order_release);
             Tensor logits = forward_batch(group, sampled);
+            if (pure_decode) decoding->store(false, std::memory_order_release);
             for (std::size_t r = 0; r < group.size(); ++r) {
                 auto& req = *group[r];
                 const int next = sampled[r];
