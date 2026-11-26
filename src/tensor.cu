@@ -710,42 +710,62 @@ __device__ void mma_16x8(float* accum, const uint4& a, unsigned b0, unsigned b1)
         : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
 }
 
-// Each warp reuses both activation fragments across two adjacent output tiles.
+// Each warp reuses its activations across two adjacent output tiles. For large
+// prefills, also reuse each weight fragment across two adjacent token tiles.
+template<int row_tiles>
 __global__ void prefill_qo_projection(const uint4* input, const uint4* weight, float* partial,
                                      int mt, int nt, int kt) {
-    const int tile_m = blockIdx.y, tile_n = blockIdx.x*8 + (threadIdx.x/32)*2;
+    const int first_m = blockIdx.y * row_tiles;
+    const int tile_n = blockIdx.x*8 + (threadIdx.x/32)*2;
     const int lane = threadIdx.x % 32;
     const int first = blockIdx.z * kt / gridDim.z, end = (blockIdx.z+1) * kt / gridDim.z;
-    float total[2][8]{};
+    float total[row_tiles][2][8]{};
     for (int chunk = first; chunk < end; chunk += 8) {
-        float high[2][8]{}, low[2][8]{};
+        float high[row_tiles][2][8]{}, low[row_tiles][2][8]{};
         for (int k = chunk; k < min(chunk+8,end); ++k) {
-            const uint4* fragments = input + (tile_m*kt + k)*64 + lane;
-            const uint4 a = fragments[0], residual = fragments[32];
+            uint4 weights[2];
             #pragma unroll
-            for (int n = 0; n < 2; ++n) {
-                const uint4 b = weight[((tile_n+n)*kt + k)*32 + lane];
-                mma_16x8(high[n], a, b.x, b.y);
-                mma_16x8(high[n]+4, a, b.z, b.w);
-                mma_16x8(low[n], residual, b.x, b.y);
-                mma_16x8(low[n]+4, residual, b.z, b.w);
+            for (int n = 0; n < 2; ++n)
+                weights[n] = weight[((tile_n+n)*kt + k)*32 + lane];
+            #pragma unroll
+            for (int m = 0; m < row_tiles; ++m) {
+                // Duplicate the last read for an unpaired tile. Only valid tiles are stored.
+                const int tile_m = min(first_m+m, mt-1);
+                const uint4* fragments = input + (tile_m*kt + k)*64 + lane;
+                const uint4 a = fragments[0], residual = fragments[32];
+                #pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    const uint4 b = weights[n];
+                    mma_16x8(high[m][n], a, b.x, b.y);
+                    mma_16x8(high[m][n]+4, a, b.z, b.w);
+                    mma_16x8(low[m][n], residual, b.x, b.y);
+                    mma_16x8(low[m][n]+4, residual, b.z, b.w);
+                }
             }
         }
         #pragma unroll
-        for (int n = 0; n < 2; ++n) {
+        for (int m = 0; m < row_tiles; ++m) {
             #pragma unroll
-            for (int i = 0; i < 8; ++i) total[n][i] += high[n][i] + low[n][i];
+            for (int n = 0; n < 2; ++n) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) total[m][n][i] += high[m][n][i] + low[m][n][i];
+            }
         }
     }
     #pragma unroll
-    for (int n = 0; n < 2; ++n) {
-        float* tile = partial + ((blockIdx.z*mt + tile_m)*nt + tile_n+n)*256;
-        float* out = tile + (lane/4)*16 + (lane%4)*2;
+    for (int m = 0; m < row_tiles; ++m) {
+        const int tile_m = first_m + m;
+        if (tile_m >= mt) return;
         #pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            const float* values = total[n] + half*4;
-            *reinterpret_cast<float2*>(out+half*8) = make_float2(values[0],values[1]);
-            *reinterpret_cast<float2*>(out+half*8+128) = make_float2(values[2],values[3]);
+        for (int n = 0; n < 2; ++n) {
+            float* tile = partial + ((blockIdx.z*mt + tile_m)*nt + tile_n+n)*256;
+            float* out = tile + (lane/4)*16 + (lane%4)*2;
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const float* values = total[m][n] + half*4;
+                *reinterpret_cast<float2*>(out+half*8) = make_float2(values[0],values[1]);
+                *reinterpret_cast<float2*>(out+half*8+128) = make_float2(values[2],values[3]);
+            }
         }
     }
 }
@@ -854,9 +874,15 @@ bool PackedMatrix::project(const float* x, const float* bias, float* y, std::siz
     const int input_blocks = (mt*16*k+255)/256;
     if (prefill_qo) {
         pack_activation_tiles<true><<<input_blocks,256,0,stream>>>(x,input.get(),rows,k);
-        prefill_qo_projection<<<dim3(nt/8,mt,splits),128,0,stream>>>(
-            reinterpret_cast<const uint4*>(input.get()), reinterpret_cast<const uint4*>(storage_->lane_packed.get()),
-            partial.get(),mt,nt,kt);
+        const auto* packed_input = reinterpret_cast<const uint4*>(input.get());
+        const auto* packed_weight = reinterpret_cast<const uint4*>(storage_->lane_packed.get());
+        if (rows >= 128) {
+            prefill_qo_projection<2><<<dim3(nt/8,(mt+1)/2,splits),128,0,stream>>>(
+                packed_input,packed_weight,partial.get(),mt,nt,kt);
+        } else {
+            prefill_qo_projection<1><<<dim3(nt/8,mt,splits),128,0,stream>>>(
+                packed_input,packed_weight,partial.get(),mt,nt,kt);
+        }
     } else {
         pack_activation_tiles<false><<<input_blocks,256,0,stream>>>(x,input.get(),rows,k);
         tensor_core_projection<Projection::dense><<<dim3((nt+3)/4,mt,splits),128,0,stream>>>(
