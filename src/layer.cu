@@ -203,6 +203,11 @@ CacheRow KVCache::append_device(std::size_t rows) {
     return first;
 }
 
+void KVCache::discard_suffix(std::size_t rows) {
+    if (rows > length_) throw std::invalid_argument("invalid KV suffix");
+    length_ -= rows;
+}
+
 void KVCache::attend(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out) {
     check_attention_shape(q, k, v, out);
     const auto rows = q.size(0);

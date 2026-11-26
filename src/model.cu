@@ -8,6 +8,8 @@
 #include <mpi.h>
 #include <algorithm>
 #include <charconv>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <future>
@@ -211,6 +213,31 @@ struct PhiTinyMoEModel::Request {
     Tensor logits;
     std::vector<int> generated;
     std::vector<int> original_prompt;
+    std::vector<int> draft_prompt;
+    std::size_t draft_count = 0;
+
+    void prepare_decode_input(int token, std::size_t steps) {
+        if (caches.empty()) {
+            input.push_back(token);
+            return;
+        }
+        input.assign(1, token);
+        draft_count = 0;
+        if (draft_prompt.size() < 2 || generated.size() + 1 >= steps) return;
+        const auto space = mc26::MAX_POSITION_EMBEDDINGS - caches.front().size();
+        if (space <= 1) return;
+        // The last verifier row produces the correction or the bonus token.
+        const auto budget = std::min({std::size_t{2}, steps - generated.size() - 1, space - 1});
+        for (std::size_t i = draft_prompt.size() - 1; i > 0; --i) {
+            if (draft_prompt[i - 1] != token) continue;
+            for (; i < draft_prompt.size() && draft_count < budget; ++i) {
+                input.push_back(draft_prompt[i]);
+                ++draft_count;
+                if (input.back() == mc26::EOS_TOKEN_ID) break;
+            }
+            break;
+        }
+    }
 };
 
 namespace {
@@ -302,18 +329,21 @@ struct PhiTinyMoEModel::PrefixHistory {
 };
 
 Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group, std::vector<int>& next) const {
-    next.resize(group.size());
-    std::vector<std::size_t> tokens, last_rows;
+    std::vector<std::size_t> tokens, head_rows;
     std::vector<AttentionSpan> spans;
     for (const auto* request : group) {
         tokens.insert(tokens.end(), request->input.begin(), request->input.end());
-        last_rows.push_back(tokens.size() - 1);
+        // Prefill needs its final row. A decode span needs the anchor and every proposed row.
+        for (auto i = tokens.size() - 1 - request->draft_count; i < tokens.size(); ++i)
+            head_rows.push_back(i);
         spans.push_back({request->input.size(), nullptr});
     }
 
+    const auto heads = head_rows.size();
+    next.resize(heads);
     if (cuda_ops::available() && tokens.size() <= mc26::MAX_POSITION_EMBEDDINGS) {
         constexpr auto width = mc26::HIDDEN_SIZE;
-        cuda_ops::DeviceBuffer<float> hidden(tokens.size()*width), last(group.size()*width), norm(group.size()*width);
+        cuda_ops::DeviceBuffer<float> hidden(tokens.size()*width), last(heads*width), norm(heads*width);
         tensor_ops::gather_device(TensorInput(embeddings_).device_data, embeddings_.size(0), width, tokens, hidden.get());
         // Pack metadata for all layers into one transfer before the first layer.
         // Each entry still points to the KV cache owned by that request and layer.
@@ -325,19 +355,19 @@ Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group, std::v
         }
         cuda_ops::DeviceBuffer<CacheRow> metadata(positions.size());
         metadata.upload(positions.data());
-        const bool captured = tokens.size()==group.size() && DecodeGraphs::current &&
+        const bool captured = tokens.size()==heads && DecodeGraphs::current &&
             DecodeGraphs::current->run(layers_,hidden.get(),metadata.get(),tokens.size(),longest);
         if (!captured) {
             for (std::size_t l = 0; l < layers_.size(); ++l)
                 layers_[l].forward_device(hidden.get(),tokens.size(),metadata.get()+l*tokens.size(),longest);
         }
-        tensor_ops::gather_device(hidden.get(), tokens.size(), width, last_rows, last.get());
-        tensor_ops::norm_device(last.get(), final_norm_weight_, final_norm_bias_, norm.get(), group.size());
-        Tensor logits({group.size(), mc26::VOCAB_SIZE});
+        tensor_ops::gather_device(hidden.get(), tokens.size(), width, head_rows, last.get());
+        tensor_ops::norm_device(last.get(), final_norm_weight_, final_norm_bias_, norm.get(), heads);
+        Tensor logits({heads, mc26::VOCAB_SIZE});
         cuda_ops::DeviceBuffer<float> output(logits.size());
-        lm_head_.forward_device(norm.get(), output.get(), group.size());
-        cuda_ops::DeviceBuffer<int> sampled(group.size());
-        tensor_ops::argmax_device(output.get(), mc26::VOCAB_SIZE, sampled.get(), group.size());
+        lm_head_.forward_device(norm.get(), output.get(), heads);
+        cuda_ops::DeviceBuffer<int> sampled(heads);
+        tensor_ops::argmax_device(output.get(), mc26::VOCAB_SIZE, sampled.get(), heads);
         output.download(logits.data());
         sampled.download(next.data());
         return logits;
@@ -350,13 +380,13 @@ Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group, std::v
         layers_[i].forward(hidden, next, spans);
         hidden = std::move(next);
     }
-    Tensor last({group.size(), mc26::HIDDEN_SIZE});
-    for (std::size_t r = 0; r < group.size(); ++r)
-        std::copy_n(&hidden.at(last_rows[r], 0), mc26::HIDDEN_SIZE, &last.at(r, 0));
+    Tensor last({heads, mc26::HIDDEN_SIZE});
+    for (std::size_t r = 0; r < heads; ++r)
+        std::copy_n(&hidden.at(head_rows[r], 0), mc26::HIDDEN_SIZE, &last.at(r, 0));
     Tensor normed(last.shape()), logits;
     tensor_ops::layer_norm(last, final_norm_weight_, final_norm_bias_, mc26::NORM_EPS, normed);
     lm_head_.forward(normed, logits);
-    for (std::size_t r = 0; r < group.size(); ++r) {
+    for (std::size_t r = 0; r < heads; ++r) {
         const float* row = logits.data() + r * mc26::VOCAB_SIZE;
         next[r] = std::max_element(row, row + mc26::VOCAB_SIZE) - row;
     }
@@ -501,6 +531,11 @@ void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
 void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
                                    PrefixHistory& history, const Completion& complete, const Refill& refill) const {
     const auto prefill_limit = batch_limit("MC_PREFILL_BATCH", 1);
+    const char* policy = std::getenv("MC_PROMPT_COPY");
+    const bool prompt_copy = policy && std::strcmp(policy, "2") == 0;
+    if (policy && !prompt_copy && std::strcmp(policy, "0") != 0)
+        throw std::invalid_argument("MC_PROMPT_COPY must be 0 or 2");
+    const bool trace = std::getenv("MC_PROMPT_COPY_TRACE") != nullptr;
     // Both waves own their requests until completion. Active pointers survive late admission.
     std::array<std::vector<Request>, 2> waves;
     std::vector<Request*> active;
@@ -514,7 +549,8 @@ void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::si
             packed_rows += input.size();
             auto caches = make_request_caches(input.size(), steps, layers_.size());
             wave.push_back({next_slot++, std::move(input), std::move(caches),
-                            Tensor({1, steps, mc26::VOCAB_SIZE}), {}, {}});
+                            Tensor({1, steps, mc26::VOCAB_SIZE}), {}, {}, {}});
+            if (prompt_copy && !wave.back().caches.empty()) wave.back().draft_prompt = wave.back().input;
         }
         if (initial || packed_rows <= mc26::MAX_POSITION_EMBEDDINGS)
             history.prepare(wave, initial ? prefill_limit : wave.size(), steps);
@@ -534,20 +570,44 @@ void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::si
             const auto count = std::min(group_limit, active.size() - first);
             std::vector<Request*> group(active.begin() + first, active.begin() + first + count);
             std::vector<int> sampled;
+            using Clock = std::chrono::steady_clock;
+            const auto start = trace ? Clock::now() : Clock::time_point{};
             Tensor logits = forward_batch(group, sampled);
+            const double forward_ms = trace ? std::chrono::duration<double, std::milli>(Clock::now() - start).count() : 0.0;
+            std::size_t row = 0, matches = 0, proposed = 0, prefill = 0;
             for (std::size_t r = 0; r < group.size(); ++r) {
                 auto& req = *group[r];
-                const int next = sampled[r];
-                std::copy_n(&logits.at(r, 0), mc26::VOCAB_SIZE, &req.logits.at(0, req.generated.size(), 0));
-                req.generated.push_back(next);
+                const auto positions = 1 + req.draft_count;
+                if (trace) {
+                    proposed += req.draft_count;
+                    prefill += req.generated.empty();
+                }
+                std::size_t used = 0;
+                int next;
+                while (true) {
+                    next = sampled[row + used];
+                    std::copy_n(&logits.at(row + used, 0), mc26::VOCAB_SIZE,
+                                &req.logits.at(0, req.generated.size(), 0));
+                    req.generated.push_back(next);
+                    ++used;
+                    if (used == positions || next != req.input[used]) break;
+                    if (trace) ++matches;
+                    if (next == mc26::EOS_TOKEN_ID) break;
+                }
+                // Only the inputs leading to an emitted logit belong in the live cache.
+                if (used < positions)
+                    for (auto& cache : req.caches) cache.discard_suffix(positions - used);
+                row += positions;
                 if (next == mc26::EOS_TOKEN_ID || req.generated.size() == steps) {
                     complete(req.slot, std::move(req.logits), std::move(req.generated));
                 } else {
-                    if (req.caches.empty()) req.input.push_back(next);
-                    else req.input.assign(1, next);
+                    req.prepare_decode_input(next, steps);
                     continuing.push_back(&req);
                 }
             }
+            if (trace)
+                std::fprintf(stderr, "prompt-copy step=%zu requests=%zu prefill=%zu positions=%zu proposed=%zu accepted=%zu forward_ms=%.4f\n",
+                             step, count, prefill, row, proposed, matches, forward_ms);
             first += count;
         }
         active = std::move(continuing);

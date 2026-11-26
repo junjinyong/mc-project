@@ -60,6 +60,7 @@ public:
     KVCache(KVCache&&) noexcept;
     std::size_t size() const { return length_; }
     CacheRow append_device(std::size_t rows);
+    void discard_suffix(std::size_t rows);
     void attend(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out);
 private:
     struct Storage;
