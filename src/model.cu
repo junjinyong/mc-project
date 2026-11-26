@@ -168,12 +168,18 @@ public:
         for (auto plan : plans_) if (plan) cudaGraphExecDestroy(plan);
     }
 
-    bool run(const std::vector<PhiDecoderLayer>& layers, float* hidden, const CacheRow* metadata,
-             std::size_t rows, std::size_t longest) {
-        if (!rows || rows>max_rows || longest>64 || layers.size()!=mc26::NUM_LAYERS) return false;
-        if (rows!=limit_ && rows!=1 && rows!=2 && rows!=4 && rows!=8) return false;
-        if (!storage_) storage_=std::make_unique<Storage>();
-        auto& s=*storage_;
+    bool prepare(std::size_t rows, std::size_t layer_count) {
+        if (!rows || rows > max_rows || layer_count != mc26::NUM_LAYERS) return false;
+        if (rows != limit_ && rows != 1 && rows != 2 && rows != 4 && rows != 8) return false;
+        if (!storage_) storage_ = std::make_unique<Storage>();
+        return true;
+    }
+
+    float* hidden() const { return storage_->hidden.get(); }
+    CacheRow* metadata() const { return storage_->metadata.get(); }
+
+    void run(const std::vector<PhiDecoderLayer>& layers, std::size_t rows) {
+        auto& s = *storage_;
         if (!plans_[rows]) {
             cudaGraph_t graph = nullptr;
             cuda_ops::check(cudaStreamBeginCapture(s.stream,cudaStreamCaptureModeThreadLocal),"begin decoder graph");
@@ -191,13 +197,7 @@ public:
             cudaGraphDestroy(graph);
             cuda_ops::check(status,"instantiate decoder graph");
         }
-        const auto bytes=rows*mc26::HIDDEN_SIZE*sizeof(float);
-        cuda_ops::check(cudaMemcpyAsync(s.hidden.get(),hidden,bytes,cudaMemcpyDeviceToDevice),"stage decoder state");
-        cuda_ops::check(cudaMemcpyAsync(s.metadata.get(),metadata,rows*layers.size()*sizeof(CacheRow),
-                                       cudaMemcpyDeviceToDevice),"stage decoder cache positions");
-        cuda_ops::check(cudaGraphLaunch(plans_[rows],nullptr),"launch decoder graph");
-        cuda_ops::check(cudaMemcpyAsync(hidden,s.hidden.get(),bytes,cudaMemcpyDeviceToDevice),"return decoder state");
-        return true;
+        cuda_ops::check(cudaGraphLaunch(plans_[rows], nullptr), "replay decoder graph");
     }
 };
 thread_local DecodeGraphs* DecodeGraphs::current = nullptr;
@@ -313,8 +313,12 @@ Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group, std::v
 
     if (cuda_ops::available() && tokens.size() <= mc26::MAX_POSITION_EMBEDDINGS) {
         constexpr auto width = mc26::HIDDEN_SIZE;
-        cuda_ops::DeviceBuffer<float> hidden(tokens.size()*width), last(group.size()*width), norm(group.size()*width);
-        tensor_ops::gather_device(TensorInput(embeddings_).device_data, embeddings_.size(0), width, tokens, hidden.get());
+        const bool single_row = tokens.size() == group.size();
+        auto* graph = DecodeGraphs::current;
+        const bool graph_storage = single_row && graph && graph->prepare(tokens.size(), layers_.size());
+        cuda_ops::DeviceBuffer<float> eager_hidden(graph_storage ? 0 : tokens.size()*width);
+        float* hidden = graph_storage ? graph->hidden() : eager_hidden.get();
+        tensor_ops::gather_device(TensorInput(embeddings_).device_data, embeddings_.size(0), width, tokens, hidden);
         // Pack metadata for all layers into one transfer before the first layer.
         // Each entry still points to the KV cache owned by that request and layer.
         std::vector<CacheRow> positions(layers_.size() * tokens.size());
@@ -323,16 +327,20 @@ Tensor PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group, std::v
             for (std::size_t r = 0; r < group.size(); ++r) spans[r].cache = &group[r]->caches[l];
             longest = std::max(longest, layer_ops::append_cache_rows(spans, positions.data() + l*tokens.size(), tokens.size()));
         }
-        cuda_ops::DeviceBuffer<CacheRow> metadata(positions.size());
-        metadata.upload(positions.data());
-        const bool captured = tokens.size()==group.size() && DecodeGraphs::current &&
-            DecodeGraphs::current->run(layers_,hidden.get(),metadata.get(),tokens.size(),longest);
-        if (!captured) {
+        cuda_ops::DeviceBuffer<CacheRow> eager_metadata(graph_storage ? 0 : positions.size());
+        CacheRow* metadata = graph_storage ? graph->metadata() : eager_metadata.get();
+        cuda_ops::check(cudaMemcpy(metadata, positions.data(), positions.size()*sizeof(CacheRow),
+                                   cudaMemcpyHostToDevice), "upload packed KV positions");
+        if (graph_storage && longest <= 64) {
+            graph->run(layers_, tokens.size());
+        } else {
             for (std::size_t l = 0; l < layers_.size(); ++l)
-                layers_[l].forward_device(hidden.get(),tokens.size(),metadata.get()+l*tokens.size(),longest);
+                layers_[l].forward_device(hidden, tokens.size(), metadata + l*tokens.size(), longest);
         }
-        tensor_ops::gather_device(hidden.get(), tokens.size(), width, last_rows, last.get());
-        tensor_ops::norm_device(last.get(), final_norm_weight_, final_norm_bias_, norm.get(), group.size());
+
+        cuda_ops::DeviceBuffer<float> last(single_row ? 0 : group.size()*width), norm(group.size()*width);
+        if (!single_row) tensor_ops::gather_device(hidden, tokens.size(), width, last_rows, last.get());
+        tensor_ops::norm_device(single_row ? hidden : last.get(), final_norm_weight_, final_norm_bias_, norm.get(), group.size());
         Tensor logits({group.size(), mc26::VOCAB_SIZE});
         cuda_ops::DeviceBuffer<float> output(logits.size());
         lm_head_.forward_device(norm.get(), output.get(), group.size());
