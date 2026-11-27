@@ -78,6 +78,21 @@ The table attributes elapsed forward time to participating requests. The evaluat
 
 Shortening a width-16 decode step would serve two purposes during a burst. The requests already assigned would finish their sequential token steps sooner, and the workers could accept queued work sooner. For background arrivals, two-thirds of pure decode time was at widths below 16 and the average dispatch wait was already under 2 ms. Forward latency at the batch sizes that form naturally is the stronger target there.
 
+## Raising the online batch cap
+
+Larger decode batches can reuse expert weights across more token rows. We tested whether that benefit reduced weighted E2E on release `b38deb8`, changing the worker and prefill caps together. Each comparison used the same uninstrumented executable on the same two exclusive nodes, eight GPUs, FIFO, warm-up off and 1,024 requests. The order in the table is the execution order. Each arm passed with zero mismatches.
+
+| Job and nodes | Seed | Caps in run order | Weighted E2E in run order (ms) | Throughput in run order (requests/s) |
+| --- | ---: | --- | --- | --- |
+| 103831, b1/b7 | 42 | 16 → 32 | 112.564 → 127.685 | 662.3 → 653.6 |
+| 103831, b1/b7 | 73 | 32 → 16 | 131.516 → 113.662 | 663.4 → 656.7 |
+| 103835, b5/b6 | 73 | 16 → 24 | 114.019 → 126.678 | 662.7 → 663.0 |
+| 103835, b5/b6 | 42 | 24 → 16 | 127.003 → 112.162 | 658.9 → 658.9 |
+
+Relative to its own matched 16/16 control, 24/24 raised the two-seed mean by 13.750 ms and 32/32 by 16.488 ms. Keep 16/16. At more than 16 rows the current forward uses separate Q/K/V projections and the expert kernels use the general padding path. The sweep measures these implementation choices together with queueing, prefill and decode. A decode-only cap or a larger-batch kernel needs a separate comparison. [Q/K/V dispatch](../src/layer.cu) · [Expert dispatch](../src/tensor.cu)
+
+For an individual reproduction, use `MC_BATCH_SIZE=24 MC_PREFILL_BATCH=24 ./run.sh -v -n 1024 --seed 42 -o /dev/null` and substitute the cap and seed from the table. For paired scoring, keep the table's two seeds and their run order within each two-node allocation, using the MPI options from `run.sh`. All eight runs used executable SHA-256 `4a2e0a97b5a4cc7face026a75dc0d93e3d7be4c97166026f564c6aee6336892a`.
+
 ## Reproduction
 
 Start from the repository root, check both Slurm queues before each allocation, and build snapshots on compute nodes. The control executable is the archived `11829d0` in `obj/validation/round-four/expert-packed`. The masked source is `b38deb8` on `codex/expert-padding-rows`. Create the following directories only for a fresh reproduction.
