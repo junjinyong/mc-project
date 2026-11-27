@@ -30,6 +30,12 @@ Pure width-16 decode contributed **50.11 ms** of the 66.77 ms of pure decode; th
 
 The fastest and slowest host-only traces differed by 3.114 ms. Their combined pre-assignment intervals differed by +2.135 ms, pure decode by +0.605 ms, and prefill plus mixed by −0.194 ms (slow minus fast). These are observations of ordinary variation on this day. They cannot assign the historical 32.153 ms gap to any phase.
 
+### Why requests waited for assignment
+
+In the same six host-only traces, **16.375 of 16.799 priority-weighted ready-queue ms (97.48%)** elapsed while all eight workers already had an assigned batch. The remaining 0.424 ms includes transitions when at least one worker had submitted its last output. For each worker and batch, take the interval from its first initial assignment through its last rank-0 submission, including any refill. For each request intersect its first-observation-to-assignment interval with the time covered by eight distinct workers, then weight the intersection by priority. All required timestamps are on rank 0. This measures outstanding batches, including host and communication time. Six-run mean ready-queue waits within priorities 5–10 and 1–2 were **0.314 and 22.680 ms**, respectively, using each cohort's own priority sum.
+
+The dispatcher takes whatever has arrived when a worker asks for work. An initially partial batch can ask for one refill after two forwards. Under a burst, an arrived request can wait for that refill or for a subsequent batch. The separate 10.640 ms scheduled-arrival-to-first-observation residual includes evaluator release timing and waiting for the dispatcher to dequeue. The current traces do not distinguish those two contributions. [Dispatch and refill](../src/model.cu)
+
 ## Where a full-width decode forward spends time
 
 Jobs 103147 and 103151 collected 77 and 79 sampled width-16 pure decode forwards across the eight workers. Over these 156 samples the host forward took **10.281 ms**, the CUDA-event interval around the 32-layer graph averaged **9.832 ms**, and the graph-end-to-logits/argmax-end device interval averaged **0.355 ms**. The mean per-sample graph share of wall time was **95.75%**. This includes on-stream gaps between kernels. It identifies the region to inspect for compute, memory traffic and idle time. In these two matched pairs the unprofiled release scored 125.565/125.321 ms and the device-sampled probe 126.956/126.649 ms. The observed end-to-end cost, including the host probe, was +1.392/+1.328 ms; these runs are excluded from the six-pair host comparison.
