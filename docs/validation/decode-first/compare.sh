@@ -15,7 +15,7 @@ for spec in "$@"; do
         gpu-base) exe="$root/seed42-phases/gpu/main" ;;
         gpu-expert) exe="$root/expert-layout/gpu-packed/main" ;;
         grouped|gpu-grouped) exe="$root/decode-first/$label/main" ;;
-        *) exit 2 ;;
+        *) exe="${MC_COMPARE_BIN_ROOT:?set the snapshot directory for custom labels}/$label/main" ;;
     esac
     dir="$out/$((++index))-$seed-$label"
     mkdir "$dir"

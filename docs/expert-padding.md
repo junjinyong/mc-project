@@ -1,0 +1,88 @@
+# Expert padding in online decode
+
+November 27, 2026. We compared inference `11829d0` with [the build that suppresses padded-row I/O](https://github.com/junjinyong/mc-project/commit/b38deb8). The question was how much latency padding costs after [lossless expert weight packing](expert-register-packing.md). Timing, routing and hardware counter runs used separate builds. The online evaluator used two nodes, eight RTX 3090s, one rank per GPU, caps 16/16, FIFO, warm-up off and 1,024 requests per seed.
+
+## Evaluator result
+
+Adopted `b38deb8`. Ten uninstrumented matched pairs reduced mean weighted E2E from **113.208 to 111.135 ms**, saving **2.073 ms (1.83%)**. The candidate won nine pairs and all five seed averages. The individual differences ranged from 0.902 ms slower to 5.652 ms faster. Each seed ran once in each execution order, with one exclusive node pair per comparison. Both builds had **0/10,240 mismatches** and identical weighted and grading E2E within each run. This compares directly to the control measured in the same jobs. [Per-run scores, nodes and binaries](validation/expert-padding/scores.tsv)
+
+| Seed | Control mean ms | Masked mean ms | Saved ms |
+| ---: | ---: | ---: | ---: |
+| 42 | 114.414 | 111.501 | 2.913 |
+| 73 | 116.110 | 114.121 | 1.990 |
+| 1352393831 | 114.685 | 111.960 | 2.726 |
+| 1491460648 | 108.850 | 107.792 | 1.059 |
+| 1834304344 | 111.981 | 110.302 | 1.679 |
+
+The rebuilt repository executable also passed `./run.sh -v -n 1024 --seed 42 -o /dev/null` in job 103733 at **110.875 ms**, 0/1,024 mismatches.
+
+The measured gain covers about 15% of the 13.895 ms gap between the previous historical release mean and 100 ms. This particular implementation leaves weight traffic and Tensor Core instruction count intact. Other algorithms for computing the same routed products may have a different limit.
+
+## Measured occupancy
+
+We recorded the real top-two routing counts for every forward, expert and layer on all eight GPUs for seeds 42 and 73. Device-side counters advanced separately in each layer, including graph replay. Each rank wrote its results after the measured interval. The analyzer checked per-layer GPU invocation counts against each worker’s forward count, each layer against two routes per actual token, and all first admissions against 1,024 requests. The probe and control on seed 42 scored 114.872 and 112.474 ms in job 103707. The probe changes timing enough to affect batch composition. The two seed surveys agree closely on tile fill. Both reported zero mismatches.
+
+| Pure decode width | Mean active experts per layer (seed 42 / 73) | Mean valid rows per issued tile (42 / 73) | Valid share (42 / 73) |
+| ---: | ---: | ---: | ---: |
+| 1 | 2.00 / 2.00 | 1.00 / 1.00 | 6.25% / 6.25% |
+| 2 | 3.63 / 3.64 | 1.10 / 1.10 | 6.89% / 6.87% |
+| 4 | 6.13 / 6.08 | 1.31 / 1.32 | 8.16% / 8.23% |
+| 16 | 11.98 / 12.04 | 2.67 / 2.66 | 16.69% / 16.61% |
+
+At width 16, each active expert fits in one tile. Sixteen tokens give 32 routed rows distributed across roughly 12 active experts. The traces contain 296 and 304 pure width-16 decode forwards, a total of 19,200 layer calls. Among active tiles, 55.7% and 56.4% had just one or two valid rows. On seed 42 the mean by expert ID ranged from 2.22 to 2.99 rows when active (2.21–2.96 on seed 73). Across all decode widths, the tile-weighted means were 2.01 and 2.05 rows. Pure prefill averaged 9.16 and 9.22, mixed forwards 6.91 and 7.54. Prefill counts refer to token rows processed after FIFO prefix reuse. [Totals by phase and width](validation/expert-padding/routes.tsv) · [Full occupancy histograms](validation/expert-padding/occupancy.tsv) · [Per-expert totals](validation/expert-padding/experts.tsv)
+
+## What the bytes count
+
+For a layer with `R` input rows, let `T` be the sum of `ceil(expert_rows / 16)` over the actual experts. There are `16T − 2R` padded rows. Empty experts and capacity-only blocks return before the product. For each padded row the following table counts the footprint of distinct intermediate addresses separately at each producing or consuming stage. The same allocation may hold different intermediates at different times.
+
+| Intermediate | Padded writes per row (bytes) | Padded reads per row (bytes) |
+| --- | ---: | ---: |
+| Packed gate/up input, high and residual FP16 | 4H | 4H |
+| Gate and up split-K partials, FP32 | 8IS | 8IS |
+| Packed middle activations, high and residual FP16 | 4I | 4I |
+| Down partial output, FP32 | 4H | 0 |
+
+Here H = 4,096, I = 448 and S is the kernel's actual split count. At width 16, S = 3 and the total is 74,240 bytes per padded row. For one **32-layer width-16 forward** the traced routes imply **147.83 MB read + 231.55 MB written** on seed 42, and **148.70 + 232.92 MB** on seed 73. For widths 1 and 4 the corresponding seed-42 totals were 160.73 and 255.21 MB. Decimal MB. This accounting excludes expert weights, original token activations, real rows and routing metadata. The real input tensor is read only for valid rows. All 16 output rows of a warp share a weight fragment.
+
+Counting repeated four-byte activation components requested by different output warps instead gives about 7.09 GB of padded reads per width-16 forward on seed 42. Gate/up shares activation addresses across 56 output tiles and down across 256. Caches and coalescing make this logical count inappropriate for a DRAM bandwidth estimate.
+
+## Controlled access suppression
+
+The diagnostic omits input packing and SiLU for padded rows, suppresses their split-K and down stores, and places zeros in the missing MMA input registers without reading those rows. Real rows keep their routing, arithmetic and output addresses. The MMA instructions and weight fetches still run for every active tile. The mask applies when there are at most 16 token rows, which also includes short prefills and mixed forwards. Larger prefills retain the control path. The MoE, cached decoder and packed decoder CPU fixtures passed. Fixed-route outputs for widths 1, 4 and 16 were byte-identical.
+
+On one RTX 3090 in job 103721 we used identical synthetic inputs and routes with real layer-15 weights, one five-kernel MoE, warm cache policy matched across arms. Nsight Compute recorded one invocation of each kernel. L2 numbers are 32-byte read/write sectors. DRAM numbers are device-wide transactions counted during each kernel and can include writebacks. Differences represent the net effect of the variant, including cache behavior, saved SiLU work and code generation. Job 103720 accidentally selected the control binary for both labels in a shell wrapper. It was discarded. The replacement job verified distinct executable hashes and used the same GPU for both arms.
+
+| Width / active experts | DRAM read MB, control → mask | DRAM write MB | L2 read MB | L2 write MB | Complete MoE µs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 / 2 | 16.72 → 16.78 | 4.01 → 2.30 | 27.60 → 18.20 | 3.57 → 0.26 | 51.02 → 49.66 |
+| 4 / 8 | 68.50 → 67.09 | 7.41 → 2.70 | 98.51 → 71.03 | 9.11 → 0.67 | 111.85 → 102.30 |
+| 16 / 12 | 103.29 → 101.58 | 8.61 → 4.29 | 141.63 → 113.92 | 12.47 → 2.35 | 175.33 → 162.43 |
+
+Complete times are the medians of four separate CUDA-event observations per arm, in balanced order. At width 16 the mask saved 1.71 MB of DRAM reads, 4.32 MB of DRAM writes and 37.84 MB of L2 traffic per layer. Multiplying the 12.897 µs fixed-layer improvement by 32 gives an **estimate of 0.413 ms per decode forward** if every layer behaved like that case. [Per-kernel hardware counters](validation/expert-padding/counters.tsv) · [Unprofiled fixed-input repeats](validation/expert-padding/fixed-repeats.tsv)
+
+
+## Online decode timings
+
+A separate seed-42 CUDA-event probe sampled steady width-16 decode across all eight workers in control/mask/mask/control order on b1/b3 (job 103724). Averaging the two runs per build, the 32-layer device graph took **8.698 → 8.474 ms** per forward (154 control and 152 masked samples, **0.224 ms saved**). The fixed-layer extrapolation above is larger than this online measurement. Complete sampled forwards averaged 9.149 → 8.891 ms. Across each full traced invocation, priority-weighted pure decode time fell from 58.828 to 57.635 ms per request. The separately observed ready-to-assignment interval rose from 15.022 to 16.575 ms. These instrumented runs have their own batch composition and cannot establish the uninstrumented score. [Device samples and weighted phases](validation/expert-padding/events.tsv)
+
+## Reproduction
+
+Start from the repository root, check both Slurm queues before each allocation, and build snapshots on compute nodes. The control executable is the archived `11829d0` in `obj/validation/round-four/expert-packed`. The masked source is `b38deb8` on `codex/expert-padding-rows`. Create the following directories only for a fresh reproduction.
+
+```bash
+r="$PWD/obj/validation/expert-padding"
+mkdir -p "$r/survey" "$r/mask"
+git archive 11829d0 Makefile src include run.sh | tar -x -C "$r/survey"
+git archive b38deb8 Makefile src include run.sh | tar -x -C "$r/mask"
+python3 docs/validation/expert-padding/survey.py "$r/survey"
+ln -s ../expert-padding/mask obj/validation/round-four/real-rows
+squeue -p mc
+squeue --me -p mc
+salloc -p mc -N2 --ntasks-per-node=4 -c6 --exclusive --gres=gpu:4 -t 2:00 \
+    bash docs/validation/expert-padding/survey.sh 42/control 42/probe 73/probe
+salloc -p mc -N1 -n1 -c6 --gres=gpu:1 -t 2:00 make -C "$r/mask" -j6
+salloc -p mc -N2 --ntasks-per-node=4 --exclusive --gres=gpu:4 -t 2:00 \
+    bash docs/validation/round-four/evaluate.sh 42/expert-packed 42/real-rows
+```
+
+Run `analyze.py OUTPUT SURVEY/42-probe SURVEY/73-probe` from [the validation directory](validation/expert-padding/) with the job-specific survey paths. Compile the [fixed-route harness](validation/expert-layout/shape.cu) against each snapshot's tensor and loader objects with both `EXPERT_REGISTER_PACKING` and `EXPERT_ALL_PACKED` defined, as in the [expert layout study](expert-register-packing.md#reproduction). Run `bash docs/validation/expert-padding/fixed.sh BASE_HARNESS MASKED_HARNESS` in a one-GPU job. For online device events, prepare and build a separate masked snapshot at `$r/gpu-masked` with [the GPU-event instrumenter](validation/seed42-phases/prepare.py) and `--gpu`. In a two-node allocation, set `MC_COMPARE_ROOT=$r/events` and `MC_COMPARE_BIN_ROOT=$r` in the environment and run `bash docs/validation/decode-first/compare.sh 42/gpu-expert 42/gpu-masked 42/gpu-masked 42/gpu-expert`.
