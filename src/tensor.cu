@@ -850,15 +850,14 @@ __device__ __forceinline__ uint4 expert_fragment(const ExpertWeightView& view, i
                       expand_expert_pair(z,pair_base),expand_expert_pair(w,pair_base));
 }
 
-template<bool gate_up>
-__global__ void native_expert(const uint4* input, float* partial, int nt, int kt, int capacity,
+__global__ void native_expert_gate_up(const uint4* input, float* partial, int nt, int kt, int capacity,
                               const ExpertTile* jobs, const int* count, const PackedExperts* weights) {
     const int m = blockIdx.y;
     if (m >= *count) return;
     const int n = blockIdx.x*4 + threadIdx.x/32, lane=threadIdx.x%32;
     const int e = jobs[m].expert;
-    const ExpertWeightView view = gate_up ? (n<nt/2 ? weights->gate[e] : weights->up[e]) : weights->down[e];
-    const int weight_offset = (gate_up ? n%(nt/2) : n)*kt;
+    const ExpertWeightView view = n<nt/2 ? weights->gate[e] : weights->up[e];
+    const int weight_offset = (n%(nt/2))*kt;
     const int first = blockIdx.z*kt/gridDim.z, end = (blockIdx.z+1)*kt/gridDim.z;
     float total[8]{};
     for (int chunk=first; chunk<end; chunk+=8) {
@@ -884,7 +883,7 @@ __global__ void native_expert(const uint4* input, float* partial, int nt, int kt
     }
 }
 
-enum class Projection { dense, expert_gate_up, expert_down };
+enum class Projection { dense, expert_down };
 
 template<Projection mode>
 __global__ void tensor_core_projection(const __half* input, const __half* weight, float* partial,
@@ -893,19 +892,13 @@ __global__ void tensor_core_projection(const __half* input, const __half* weight
     const int tile_n = blockIdx.x * 4 + threadIdx.x/32;
     if (tile_n >= nt) return;
     const int tile_m = blockIdx.y;
-    int weight_tile = tile_n;
     if constexpr (mode != Projection::dense) {
         if (tile_m >= *count) return;
         const int e = jobs[tile_m].expert;
-        if constexpr (mode == Projection::expert_gate_up) {
-            weight = static_cast<const __half*>(tile_n < nt/2 ? experts->gate[e].data : experts->up[e].data);
-            weight_tile = tile_n % (nt/2);
-        } else {
-            weight = static_cast<const __half*>(experts->down[e].data);
-        }
+        weight = static_cast<const __half*>(experts->down[e].data);
     }
     const int first = blockIdx.z * kt / gridDim.z, end = (blockIdx.z + 1) * kt / gridDim.z;
-    project_tile(input + tile_m*kt*512, weight + weight_tile*kt*256,
+    project_tile(input + tile_m*kt*512, weight + tile_n*kt*256,
                  partial + ((blockIdx.z*mt+tile_m)*nt+tile_n)*256, first, end);
 }
 
@@ -1119,7 +1112,7 @@ __global__ void activate_experts(const ExpertTile* jobs, const int* count, const
     sum *= weights->gate[expert].inverse_scale;
     up *= weights->up[expert].inverse_scale;
     const float value = (sum / (1.0f + static_cast<float>(exp(-double(sum))))) * up;
-    const int index = (tile*(n/16)+col/16)*512 + mma_lane_offset<true>(row,col);
+    const int index = (tile*(n/16)+col/16)*512 + row*16 + col%16;
     const __half hi = __float2half_rn(value);
     middle[index] = hi;
     middle[index+256] = __float2half_rn(value - __half2float(hi));
@@ -1155,12 +1148,12 @@ void tensor_ops::project_experts(const ExpertTile* jobs, const int* count, int c
                                    middle(std::size_t(capacity)*16*inner*2);
     cuda_ops::DeviceBuffer<float> partial(std::size_t(capacity)*16*std::max(splits*2*inner,hidden));
     pack_expert_inputs<<<dim3(16*hidden/256,capacity),256,0,cuda_ops::forward_stream()>>>(jobs,count,input,packed.get());
-    native_expert<true><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
+    native_expert_gate_up<<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
         reinterpret_cast<const uint4*>(packed.get()),partial.get(),gate_tiles,hidden/16,capacity,jobs,count,weights);
     activate_experts<<<dim3(16*inner/256,capacity),256,0,cuda_ops::forward_stream()>>>(
         jobs,count,weights,partial.get(),middle.get(),capacity,splits);
-    native_expert<false><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
-        reinterpret_cast<const uint4*>(middle.get()),partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
+    tensor_core_projection<Projection::expert_down><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
+        middle.get(),nullptr,partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
     combine_down<<<(rows*hidden+255)/256,256,0,cuda_ops::forward_stream()>>>(
         jobs,weights,packed_rows,partial.get(),output,rows*hidden,residual);
     cuda_ops::check(cudaGetLastError(), "tensor core expert projections");

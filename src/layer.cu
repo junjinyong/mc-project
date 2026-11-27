@@ -408,7 +408,8 @@ __global__ void make_routed_tiles(const int* selected, int choices, ExpertTile* 
 }
 
 struct PhiMoE::DeviceWeights {
-    std::array<PackedExpertMatrix, 3 * mc26::NUM_EXPERTS> packed;
+    std::array<PackedExpertMatrix, mc26::NUM_EXPERTS> gate, up;
+    std::array<PackedMatrix, mc26::NUM_EXPERTS> down;
     cuda_ops::DeviceBuffer<PackedExperts> table{1};
     int device;
     void project(const float* input, const float* router, float* output, std::size_t rows, bool residual) const {
@@ -439,15 +440,15 @@ PhiMoE::PhiMoE(const ModelLoader& loader, std::size_t layer_idx) {
         PackedExperts view;
         for (std::size_t e = 0; e < experts_.size(); ++e) {
             auto& expert = experts_[e];
-            auto pack = [&](ModelWeight& weight, int index) {
-                auto& dest = device->packed[3 * e + index];
-                dest = PackedExpertMatrix(TensorInput(weight));
-                weight.release_device_copy();
-                return dest.view();
-            };
-            view.gate[e] = pack(expert.w1_, 0);
-            view.up[e] = pack(expert.w3_, 1);
-            view.down[e] = pack(expert.w2_, 2);
+            device->gate[e] = PackedExpertMatrix(TensorInput(expert.w1_));
+            device->up[e] = PackedExpertMatrix(TensorInput(expert.w3_));
+            device->down[e] = PackedMatrix(TensorInput(expert.w2_));
+            view.gate[e] = device->gate[e].view();
+            view.up[e] = device->up[e].view();
+            view.down[e] = device->down[e].view();
+            expert.w1_.release_device_copy();
+            expert.w3_.release_device_copy();
+            expert.w2_.release_device_copy();
         }
         device->table.upload(&view);
         device_weights_ = std::move(device);

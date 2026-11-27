@@ -168,7 +168,8 @@ private:
 };
 
 struct PackedExperts {
-    ExpertWeightView gate[16], up[16], down[16];
+    ExpertWeightView gate[16], up[16];
+    PackedWeightView down[16];
 };
 // Tile-major FP16 storage and FP32 accumulation for model projections.
 class PackedMatrix {
