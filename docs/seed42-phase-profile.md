@@ -36,6 +36,22 @@ In the same six host-only traces, **16.375 of 16.799 priority-weighted ready-que
 
 The dispatcher takes whatever has arrived when a worker asks for work. An initially partial batch can ask for one refill after two forwards. Under a burst, an arrived request can wait for that refill or for a subsequent batch. The separate 10.640 ms scheduled-arrival-to-first-observation residual includes evaluator release timing and waiting for the dispatcher to dequeue. The current traces do not distinguish those two contributions. [Dispatch and refill](../src/model.cu)
 
+### Prefill/decode placement and KV handoff
+
+Each GPU keeps each assigned request through its prompt forward and subsequent decode steps. A refill can put fresh and incumbent requests in the same forward. In the six host-only seed-42 traces, the shares of **summed worker forward wall time** were 21.69% all-new prefill, 7.31% mixed and 71.01% pure decode. Use the clock-aligned forward-to-end intervals, counting a forward once per worker. On average **98.45% of pure prefill worker-time overlapped pure decode on at least one other worker**, while 50.79% of prefill worker-time occurred with three or more workers in pure prefill simultaneously. These are host forward intervals; they measure the observed flexible schedule and cannot predict a specialized pool's E2E. In particular, a fixed two-prefill-worker cap would change concurrency during bursts.
+
+A handoff after prefill needs the prompt KV at the decode worker. At the current FP32 layout each prompt token has 32 layers × 2 (K,V) × 4 heads × 128 channels × 4 bytes = 128 KiB. Without destination prefix reuse, the 19,803 prompt tokens across 1,024 requests represent 2.596 GB, or 2.417 MiB per request. The measurements below use uniform 19-token prompts and one contiguous payload. Each transfer goes from source GPU to pinned host memory, across MPI, and from pinned memory to the destination GPU. Timing ends when the destination confirms completion. The measured source GPU reported no CUDA peer access to either local destination. Jobs 103159 and 103160 used b5/b6 with the production UCX transport and one transfer at a time. Each job ran five warm-ups followed by 31 timed transfers per size and route, with destination byte verification. Entries are the two job medians, in milliseconds.
+
+| Route | 1 request, 2.375 MiB | 16 requests, 38 MiB |
+| --- | ---: | ---: |
+| b5 GPU0 → b5 GPU1 (same NUMA node) | 0.414 / 0.411 | 6.497 / 6.482 |
+| b5 GPU0 → b5 GPU2 (cross-NUMA) | 0.411 / 0.414 | 6.476 / 6.517 |
+| b5 GPU0 → b6 GPU0 (InfiniBand) | 0.419 / 0.420 | 6.415 / 6.426 |
+
+The test excludes packing the real per-layer allocations, contention, decode-queue admission and overlap with inference. A batched copy exposes its full duration to requests that must await the whole payload. Chunked handoff can change that tradeoff. Static phase specialization could isolate decodes from new prompts and form more uniform batches, but its two queues and fixed capacities also introduce waiting. There is no scored phase-disaggregated implementation in this comparison. [Transfer fixture](validation/kv-handoff.cpp) · [Allocation runner](validation/kv-handoff.sh)
+
+To repeat on an available pair after checking the partition queue, run `salloc -p mc -N2 --ntasks-per-node=4 --nodelist=b5,b6 --exclusive --gres=gpu:4 -t 2:00 bash docs/validation/kv-handoff.sh` from the repository root.
+
 ## Where a full-width decode forward spends time
 
 Jobs 103147 and 103151 collected 77 and 79 sampled width-16 pure decode forwards across the eight workers. Over these 156 samples the host forward took **10.281 ms**, the CUDA-event interval around the 32-layer graph averaged **9.832 ms**, and the graph-end-to-logits/argmax-end device interval averaged **0.355 ms**. The mean per-sample graph share of wall time was **95.75%**. This includes on-stream gaps between kernels. It identifies the region to inspect for compute, memory traffic and idle time. In these two matched pairs the unprofiled release scored 125.565/125.321 ms and the device-sampled probe 126.956/126.649 ms. The observed end-to-end cost, including the host probe, was +1.392/+1.328 ms; these runs are excluded from the six-pair host comparison.
