@@ -78,6 +78,20 @@ The table attributes elapsed forward time to participating requests. The evaluat
 
 Shortening a width-16 decode step would serve two purposes during a burst. The requests already assigned would finish their sequential token steps sooner, and the workers could accept queued work sooner. For background arrivals, two-thirds of pure decode time was at widths below 16 and the average dispatch wait was already under 2 ms. Forward latency at the batch sizes that form naturally is the stronger target there.
 
+### Completions during and after each burst
+
+In the same two seed-42 traces we counted scheduled arrivals and all rank-0 submissions inside each burst window, irrespective of when the completed requests arrived. Ranges span the two runs. Outstanding requests include both scheduled arrivals awaiting assignment and requests already assigned to workers.
+
+| Burst | Duration (ms) | Arrivals | Submissions in window | Outstanding at end | Of those, awaiting assignment | Submissions in next 100 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 77.8 | 263 | 22–23 | 263–269 | 141–145 | 118–128 |
+| 2 | 46.8 | 159 | 17–19 | 163–168 | 64–67 | 102–121 |
+| 3 | 68.7 | 234 | 26–29 | 232–235 | 109–132 | 119–123 |
+
+The three windows totaled 193.3 ms. They received 656 requests (3,394/s) and recorded 67 and 69 submissions in the two runs (352/s averaged over both). Of those submissions, 66 and 63 belonged to requests scheduled before the corresponding burst. Across the first 100 ms after each burst, the system completed 1,185 requests/s on average while arrivals averaged 293/s. These are observed window rates. Peak sustainable capacity would need a continuously backlogged benchmark. The last request from each burst finished 186–268 ms after that burst ended, rounded to the nearest millisecond across all six observations.
+
+We reconstructed the evaluator time origin by matching the priority-weighted mean of the rank-0 submission timestamp minus the scheduled arrival to the printed weighted E2E. The last reconstructed submission matched the evaluator's elapsed time within 0.001 ms in each run. The nearest submit or assignment to a burst boundary was over 0.02 ms away. [Evaluator timestamps and weighting](../src/online_env.cpp)
+
 ## Raising the online batch cap
 
 Larger decode batches can reuse expert weights across more token rows. We tested whether that benefit reduced weighted E2E on release `b38deb8`, changing the worker and prefill caps together. Each comparison used the same uninstrumented executable on the same two exclusive nodes, eight GPUs, FIFO, warm-up off and 1,024 requests. The order in the table is the execution order. Each arm passed with zero mismatches.

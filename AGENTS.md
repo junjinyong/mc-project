@@ -45,7 +45,7 @@ Use the repository skill [mc-inference-experiment](.agents/skills/mc-inference-e
 
 **November 27, 2026, current inference `b38deb8`.** Mask padded expert activation reads, partial stores and SiLU work on forwards of at most 16 token rows. In online width-16 decode, 2.66–2.67 of 16 rows per issued tile were valid. Seed-42 steady decoder graphs averaged 8.698 → 8.474 ms. Ten order-balanced pairs across five seeds averaged **113.208 → 111.135 ms** weighted E2E on eight GPUs, caps 16/16, FIFO and 0/10,240 mismatches per arm. [Live routing, byte accounting, counter measurements and scoring evidence](docs/expert-padding.md)
 
-In two seed-42 release traces, burst arrivals spent 24.6 ms waiting for dispatch and 62.2 ms in pure decode, including 56.9 ms at width 16. Background arrivals spent 1.8 ms waiting and 49.2 ms in pure decode. [Burst and background arrival breakdown](docs/expert-padding.md#burst-and-background-arrivals)
+In two seed-42 release traces, burst arrivals spent 24.6 ms waiting for dispatch and 62.2 ms in pure decode, including 56.9 ms at width 16. Background arrivals spent 1.8 ms waiting and 49.2 ms in pure decode. Bursts received 3,394 requests/s and ended with 64–145 requests still awaiting assignment. [Arrival breakdown and drain rates](docs/expert-padding.md#burst-and-background-arrivals)
 
 On the same release, raising both caps from 16 to 24 or 32 increased weighted E2E by 13.750 or 16.488 ms respectively across seeds 42 and 73. [Matched batch-cap runs](docs/expert-padding.md#raising-the-online-batch-cap)
 
