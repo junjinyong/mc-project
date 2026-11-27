@@ -146,6 +146,11 @@ struct PackedWeightView {
     const void* data;
     float inverse_scale;
 };
+struct ProjectionOutput {
+    PackedWeightView weight;
+    const float* bias;
+    float* output;
+};
 struct PackedExperts {
     PackedWeightView gate[16], up[16], down[16];
 };
@@ -162,6 +167,7 @@ private:
 };
 
 namespace tensor_ops {
+void project_decode_qkv(const float* input, int rows, ProjectionOutput q, ProjectionOutput k, ProjectionOutput v);
 void project_experts(const ExpertTile* jobs, const int* count, int capacity,
                      const PackedExperts* weights, const float* input, float* output,
                      const int* packed_rows, int rows, bool residual);

@@ -11,6 +11,7 @@
 class Linear {
 public:
     Linear() = default;
+    ProjectionOutput target(float* output) const;
     Linear(const ModelLoader& loader, const std::string& weight, const std::string& bias = "");
     void forward(const Tensor& x, Tensor& y) const;
     void forward_device(const float* x, float* y, std::size_t rows) const;

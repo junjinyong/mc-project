@@ -770,6 +770,32 @@ __global__ void prefill_qo_projection(const uint4* input, const uint4* weight, f
     }
 }
 
+__device__ __forceinline__ void project_tile(const __half* input, const __half* weight,
+                                             float* partial, int first, int end) {
+    using Acc = wmma::fragment<wmma::accumulator,16,16,16,float>;
+    Acc total;
+    wmma::fill_fragment(total, 0.0f);
+    for (int chunk = first; chunk < end; chunk += 8) {
+        Acc high, low;
+        wmma::fill_fragment(high,0.0f);
+        wmma::fill_fragment(low,0.0f);
+        for (int p = chunk; p < min(end,chunk+8); ++p) {
+            wmma::fragment<wmma::matrix_a,16,16,16,__half,wmma::row_major> a, residual;
+            wmma::fragment<wmma::matrix_b,16,16,16,__half,wmma::col_major> b;
+            const __half* x = input + p*512;
+            wmma::load_matrix_sync(a, x, 16);
+            wmma::load_matrix_sync(residual, x+256, 16);
+            wmma::load_matrix_sync(b, weight + p*256, 16);
+            wmma::mma_sync(high,a,b,high);
+            wmma::mma_sync(low,residual,b,low);
+        }
+        #pragma unroll
+        for (int i=0; i<total.num_elements; ++i) total.x[i] += high.x[i] + low.x[i];
+    }
+    wmma::store_matrix_sync(partial,
+                            total,16,wmma::mem_row_major);
+}
+
 enum class Projection { dense, expert_gate_up, expert_down };
 
 template<Projection mode>
@@ -791,39 +817,70 @@ __global__ void tensor_core_projection(const __half* input, const __half* weight
         }
     }
     const int first = blockIdx.z * kt / gridDim.z, end = (blockIdx.z + 1) * kt / gridDim.z;
-    using Acc = wmma::fragment<wmma::accumulator,16,16,16,float>;
-    Acc total;
-    wmma::fill_fragment(total, 0.0f);
-    for (int chunk = first; chunk < end; chunk += 8) {
-        Acc high, low;
-        wmma::fill_fragment(high,0.0f);
-        wmma::fill_fragment(low,0.0f);
-        for (int p = chunk; p < min(end,chunk+8); ++p) {
-            wmma::fragment<wmma::matrix_a,16,16,16,__half,wmma::row_major> a, residual;
-            wmma::fragment<wmma::matrix_b,16,16,16,__half,wmma::col_major> b;
-            const __half* x = input + (tile_m*kt + p)*512;
-            wmma::load_matrix_sync(a, x, 16);
-            wmma::load_matrix_sync(residual, x+256, 16);
-            wmma::load_matrix_sync(b, weight + (weight_tile*kt+p)*256, 16);
-            wmma::mma_sync(high,a,b,high);
-            wmma::mma_sync(low,residual,b,low);
-        }
-        #pragma unroll
-        for (int i=0; i<total.num_elements; ++i) total.x[i] += high.x[i] + low.x[i];
-    }
-    wmma::store_matrix_sync(partial+((blockIdx.z*mt+tile_m)*nt+tile_n)*256,
-                            total,16,wmma::mem_row_major);
+    project_tile(input + tile_m*kt*512, weight + weight_tile*kt*256,
+                 partial + ((blockIdx.z*mt+tile_m)*nt+tile_n)*256, first, end);
 }
 
-__global__ void finish_projection(const float* partial, const float* bias, float* output,
-                                  int m, int n, int mt, int splits, float inverse_scale) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= m*n) return;
+__device__ __forceinline__ void finish_element(const float* partial, const float* bias, float* output,
+                                               int i, int n, int mt, int splits, float inverse_scale) {
     const int row = i/n, col = i%n;
     const int tile_offset = ((row/16)*(n/16)+col/16)*256+(row%16)*16+col%16;
     float sum = 0.0f;
     for (int s=0; s<splits; ++s) sum += partial[s*mt*16*n+tile_offset];
     output[i] = sum * inverse_scale + (bias ? bias[col] : 0.0f);
+}
+
+__global__ void finish_projection(const float* partial, const float* bias, float* output,
+                                  int m, int n, int mt, int splits, float inverse_scale) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < m*n) finish_element(partial, bias, output, i, n, mt, splits, inverse_scale);
+}
+
+constexpr int q_width = mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM;
+constexpr int kv_width = mc26::NUM_KV_HEADS * mc26::HEAD_DIM;
+constexpr int qkv_kt = mc26::HIDDEN_SIZE / 16;
+static_assert(q_width % 64 == 0 && kv_width % 64 == 0);
+
+// Use the same K ranges as the three independent one-row-tile projections.
+constexpr int decode_splits(int width) {
+    const int blocks = width / 64;
+    return std::min(qkv_kt / 8, (512 + blocks - 1) / blocks);
+}
+constexpr int q_splits = decode_splits(q_width), kv_splits = decode_splits(kv_width);
+constexpr int q_blocks = q_width/64 * q_splits;
+constexpr int kv_blocks = kv_width/64 * kv_splits;
+constexpr int q_partials = 16*q_width*q_splits;
+constexpr int kv_partials = 16*kv_width*kv_splits;
+
+__global__ void decode_qkv_product(const __half* input, float* partial, ProjectionOutput q,
+                                   ProjectionOutput k, ProjectionOutput v) {
+    const int block = blockIdx.x;
+    const bool query = block < q_blocks;
+    const int width = query ? q_width : kv_width;
+    const int splits = query ? q_splits : kv_splits;
+    const bool value = block >= q_blocks + kv_blocks;
+    const int local = query ? block : block - q_blocks - (value ? kv_blocks : 0);
+    const int split = local / (width/64);
+    const int tile = 4*(local % (width/64)) + threadIdx.x/32;
+    const auto* weight = static_cast<const __half*>(query ? q.weight.data : value ? v.weight.data : k.weight.data);
+    if (!query) partial += q_partials + (value ? kv_partials : 0);
+    project_tile(input, weight + tile*qkv_kt*256, partial + split*16*width + tile*256,
+                 split*qkv_kt/splits, (split+1)*qkv_kt/splits);
+}
+
+__global__ void finish_decode_qkv(const float* partial, int rows, ProjectionOutput q,
+                                  ProjectionOutput k, ProjectionOutput v) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int query_end = rows*q_width, key_end = query_end + rows*kv_width;
+    if (i >= key_end + rows*kv_width) return;
+    if (i < query_end) {
+        finish_element(partial, q.bias, q.output, i, q_width, 1, q_splits, q.weight.inverse_scale);
+    } else {
+        const bool value = i >= key_end;
+        const auto target = value ? v : k;
+        finish_element(partial + q_partials + (value ? kv_partials : 0), target.bias, target.output,
+                       i - (value ? key_end : query_end), kv_width, 1, kv_splits, target.weight.inverse_scale);
+    }
 }
 }
 
@@ -891,6 +948,19 @@ bool PackedMatrix::project(const float* x, const float* bias, float* y, std::siz
     finish_projection<<<(rows*n+255)/256,256,0,cuda_ops::forward_stream()>>>(partial.get(),bias,y,rows,n,mt,splits,storage_->inverse_scale);
     cuda_ops::check(cudaGetLastError(), "tensor core projection");
     return true;
+}
+
+// All three products consume the same padded 16-row activation tile.
+void tensor_ops::project_decode_qkv(const float* x, int rows, ProjectionOutput q, ProjectionOutput k,
+                                    ProjectionOutput v) {
+    const auto stream = cuda_ops::forward_stream();
+    cuda_ops::DeviceBuffer<__half> input(qkv_kt*512);
+    cuda_ops::DeviceBuffer<float> partial(q_partials + 2*kv_partials);
+    pack_activation_tiles<false><<<16*mc26::HIDDEN_SIZE/256,256,0,stream>>>(x,input.get(),rows,mc26::HIDDEN_SIZE);
+    decode_qkv_product<<<q_blocks+2*kv_blocks,128,0,stream>>>(input.get(),partial.get(),q,k,v);
+    const int elements = rows*(q_width + 2*kv_width);
+    finish_decode_qkv<<<(elements+255)/256,256,0,stream>>>(partial.get(),rows,q,k,v);
+    cuda_ops::check(cudaGetLastError(), "grouped decode Q/K/V");
 }
 
 PackedWeightView PackedMatrix::view() const {

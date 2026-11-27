@@ -223,6 +223,10 @@ Linear::Linear(const ModelLoader& loader, const std::string& weight, const std::
     if (!bias.empty() && loader.has(bias)) bias_ = loader.load_weight(bias);
 }
 
+ProjectionOutput Linear::target(float* output) const {
+    return {packed_.view(), TensorInput(bias_).device_data, output};
+}
+
 void Linear::forward_device(const float* x, float* y, std::size_t rows) const {
     const float* bias = TensorInput(bias_).device_data;
     if (!packed_.project(x, bias, y, rows)) tensor_ops::project_device(x, weight_, bias, y, rows);
@@ -529,9 +533,14 @@ void PhiAttention::forward_device(const float* input, float* output, std::size_t
                                   const CacheRow* metadata, std::size_t longest) const {
     cuda_ops::DeviceBuffer<float> q(rows * query_width), k(rows * kv_width), v(rows * kv_width);
     cuda_ops::DeviceBuffer<float> context(rows * query_width);
-    q_proj_.forward_device(input, q.get(), rows);
-    k_proj_.forward_device(input, k.get(), rows);
-    v_proj_.forward_device(input, v.get(), rows);
+    if (rows <= 16) {
+        tensor_ops::project_decode_qkv(input, rows, q_proj_.target(q.get()),
+                                       k_proj_.target(k.get()), v_proj_.target(v.get()));
+    } else {
+        q_proj_.forward_device(input, q.get(), rows);
+        k_proj_.forward_device(input, k.get(), rows);
+        v_proj_.forward_device(input, v.get(), rows);
+    }
     rotate_and_append<<<dim3(rows, mc26::NUM_ATTENTION_HEADS + mc26::NUM_KV_HEADS), mc26::HEAD_DIM / 2,0,cuda_ops::forward_stream()>>>(
         q.get(), k.get(), v.get(), metadata);
     attend_device(q.get(),nullptr,nullptr,context.get(),0,metadata,rows,longest);
