@@ -1,0 +1,96 @@
+--- a/src/layer.cu
++++ b/src/layer.cu
+@@ -533,7 +533,7 @@
+                                   const CacheRow* metadata, std::size_t longest) const {
+     cuda_ops::DeviceBuffer<float> q(rows * query_width), k(rows * kv_width), v(rows * kv_width);
+     cuda_ops::DeviceBuffer<float> context(rows * query_width);
+-    if (rows <= 16) {
++    if (rows <= 16 || rows == 24) {
+         tensor_ops::project_decode_qkv(input, rows, q_proj_.target(q.get()),
+                                        k_proj_.target(k.get()), v_proj_.target(v.get()));
+     } else {
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -952,6 +952,66 @@
+ constexpr int q_partials = 16*q_width*q_splits;
+ constexpr int kv_partials = 16*kv_width*kv_splits;
+
++constexpr int wide_qkv = q_width + 2 * kv_width;
++constexpr int wide_splits = qkv_kt / 8;
++static_assert(qkv_kt % 8 == 0);
++
++// Process both row tiles in one warp. Each eight-tile K range matches the
++// existing 24-row Q, K and V reductions and shares each weight fragment.
++__global__ void decode_qkv_wide_product(const __half* input, float* partial,
++                                        ProjectionOutput q, ProjectionOutput k, ProjectionOutput v) {
++    const int tile = blockIdx.x * 4 + threadIdx.x / 32;
++    const int col = tile * 16;
++    const bool is_query = col < q_width;
++    const bool is_value = col >= q_width + kv_width;
++    const ProjectionOutput target = is_query ? q : (is_value ? v : k);
++    const int local_col = col - (is_query ? 0 : is_value ? q_width + kv_width : q_width);
++    const auto* weight = static_cast<const __half*>(target.weight.data) + local_col / 16 * qkv_kt * 256;
++    using Acc = wmma::fragment<wmma::accumulator,16,16,16,float>;
++    Acc hi[2], lo[2];
++    #pragma unroll
++    for (int row = 0; row < 2; ++row) {
++        wmma::fill_fragment(hi[row], 0.f);
++        wmma::fill_fragment(lo[row], 0.f);
++    }
++    for (int part = 0; part < 8; ++part) {
++        const int kt = blockIdx.y * 8 + part;
++        wmma::fragment<wmma::matrix_b,16,16,16,__half,wmma::col_major> b;
++        wmma::load_matrix_sync(b, weight + kt * 256, 16);
++        #pragma unroll
++        for (int row = 0; row < 2; ++row) {
++            const __half* x = input + (row * qkv_kt + kt) * 512;
++            wmma::fragment<wmma::matrix_a,16,16,16,__half,wmma::row_major> a;
++            wmma::load_matrix_sync(a, x, 16);
++            wmma::mma_sync(hi[row], a, b, hi[row]);
++            wmma::load_matrix_sync(a, x + 256, 16);
++            wmma::mma_sync(lo[row], a, b, lo[row]);
++        }
++    }
++    #pragma unroll
++    for (int row = 0; row < 2; ++row) {
++        #pragma unroll
++        for (int i=0; i<hi[row].num_elements; ++i) hi[row].x[i] += lo[row].x[i];
++        float* out = partial + (blockIdx.y * 2 + row) * 16 * wide_qkv + tile * 256;
++        wmma::store_matrix_sync(out, hi[row], 16, wmma::mem_row_major);
++    }
++}
++
++__global__ void finish_decode_qkv_wide(const float* partial, ProjectionOutput q, ProjectionOutput k,
++                                       ProjectionOutput v) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= 24 * wide_qkv) return;
++    const int row = i / wide_qkv, col = i % wide_qkv;
++    const bool is_query = col < q_width, is_value = col >= q_width + kv_width;
++    const ProjectionOutput target = is_query ? q : (is_value ? v : k);
++    const int local_col = col - (is_query ? 0 : is_value ? q_width + kv_width : q_width);
++    const int index = ((row/16)*(wide_qkv/16)+col/16)*256 + row%16*16 + col%16;
++    float sum = 0.f;
++    for (int split=0; split<wide_splits; ++split) sum += partial[split*32*wide_qkv + index];
++    target.output[row*(is_query ? q_width : kv_width)+local_col] =
++        sum * target.weight.inverse_scale + (target.bias ? target.bias[local_col] : 0.f);
++}
++
+ __global__ void decode_qkv_product(const __half* input, float* partial, ProjectionOutput q,
+                                    ProjectionOutput k, ProjectionOutput v) {
+     const int block = blockIdx.x;
+@@ -1085,6 +1145,15 @@
+ void tensor_ops::project_decode_qkv(const float* x, int rows, ProjectionOutput q, ProjectionOutput k,
+                                     ProjectionOutput v) {
+     const auto stream = cuda_ops::forward_stream();
++    if (rows == 24) {
++        cuda_ops::DeviceBuffer<__half> input(2*qkv_kt*512);
++        cuda_ops::DeviceBuffer<float> partial(wide_splits*32*wide_qkv);
++        pack_activation_tiles<false><<<32*mc26::HIDDEN_SIZE/256,256,0,stream>>>(x,input.get(),rows,mc26::HIDDEN_SIZE);
++        decode_qkv_wide_product<<<dim3(wide_qkv/64,wide_splits),128,0,stream>>>(input.get(),partial.get(),q,k,v);
++        finish_decode_qkv_wide<<<(rows*wide_qkv+255)/256,256,0,stream>>>(partial.get(),q,k,v);
++        cuda_ops::check(cudaGetLastError(), "24-row grouped Q/K/V");
++        return;
++    }
+     cuda_ops::DeviceBuffer<__half> input(qkv_kt*512);
+     cuda_ops::DeviceBuffer<float> partial(q_partials + 2*kv_partials);
+     pack_activation_tiles<false><<<16*mc26::HIDDEN_SIZE/256,256,0,stream>>>(x,input.get(),rows,mc26::HIDDEN_SIZE);

@@ -123,6 +123,31 @@ Both arms had zero mismatches in 2,048 requests each. Job 103901 on b5/b6 ran co
 
 Job 103911 separately logged rank-0 submission timestamps on seed 42 in control/candidate/candidate/control order. Burst arrivals averaged **129.91 → 140.91 ms**, and background arrivals **78.39 → 82.93 ms**. Across the first 100 ms following each of the three bursts in both runs, submissions fell from 716 to 673, or **1,193 → 1,122 requests/s**. Each trace passed validation and reconstructed the printed score within 0.05 ms when aligned to the last submission and evaluator elapsed time. The diagnostic measures the policy's net effect. To explain it, profile time per pure decode step at 16 and 24, followed by the separate prefill chunks and priority-weighted dispatch delays. Width 24 needs a step shorter than 1.5 times the width-16 step to increase pure decode tokens/s.
 
+### Pure decode at widths 16 and 24
+
+On release `b38deb8`, job 103944 used one RTX 3090, one rank, seed 42, 384 requests, FIFO, prefill cap 16 and decode caps 16/24/24/16. Each row pools the two invocations at its width. We sampled every fourth eligible pure decode forward after the first graph capture and counted one generated token per active row. Different caps change the batches and their expert routes. All four runs validated with zero mismatches.
+
+| Active requests | Sampled steps | 32-layer device graph (ms) | Full sampled forward (ms) | Tokens/s during those forwards |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 77 | 8.462 | 8.941 | 1,789 |
+| 24 | 50 | 10.868 | 11.413 | 2,103 |
+
+Width 24 increased pure decode throughput by 17.5% while increasing per-token step latency by 27.6%. The per-worker break-even for tokens/s is 13.412 ms at width 24 given the measured 8.941 ms at width 16. A separate Nsight Systems run on 192 requests (103945) measured three steady forwards at each width on the same GPU. Q/K/V input projections spanned 1.326 vs. 2.201 ms across 32 layers. The graph grew from 544 to 736 kernel nodes as Q/K/V went from three to nine launches per layer. Gate/up averaged 2.866 vs. 3.384 ms and down 1.580 vs. 1.907 ms. These are service measurements. The online policy comparison above includes queueing and prefill.
+
+To test the Q/K/V contribution, we added a [24-row grouped kernel](validation/expert-padding/grouped-qkv24.patch) on top of the same backlog admission policy. It packs Q/K/V input once and reuses each weight fragment across both 16-row tiles inside a warp. Both tiles keep the 32 original eight-tile reduction ranges. A component comparison against the three release projections covered layers 0, 15 and 31 with two input tensors per layer. All 442,368 FP32 outputs matched bit for bit. The change applies to any forward with exactly 24 input rows.
+
+In job 103962, the same GPU ran the old and new 24-row kernels on seed 42. Across three Nsight Systems samples per build, grouped Q/K/V reduced its 32-layer span from 2.202 to 1.981 ms. The full traced decoder graph fell from 10.885 to 10.624 ms and had 544 nodes after grouping. All 192 requests passed in both runs. To reproduce the width comparisons, prepare the [release CUDA-event probe](validation/seed42-phases/prepare.py) and [steady-graph marker](validation/decode-first/mark.py) in isolated snapshots. In each, select the configured full width, look up the captured graph at that width, and keep the existing pure-decode filter. Run one MPI rank on one reserved GPU with the caps, counts and order above. The 24-row kernel comparison uses cap 24 in both arms and the same three-marked-step analysis as the [original graph experiment](decode-qkv.md#reproduction).
+
+The unprofiled eight-GPU comparison used b1/b7, FIFO, prefill cap 16, warm-up off and 1,024 requests per seed. Jobs 103963 and 103967 ran the three builds in opposite orders. The 24-row policy activates only with at least 64 requests ready. All three builds had 0/2,048 mismatches per arm.
+
+| Seed | Release cap 16 (ms) | Backlog 24, existing Q/K/V (ms) | Backlog 24, grouped Q/K/V (ms) |
+| ---: | ---: | ---: | ---: |
+| 42 | 111.978 | 119.071 | 119.758 |
+| 73 | 114.894 | 123.207 | 120.596 |
+| Mean weighted E2E | 113.436 | 121.139 | 120.177 |
+
+The new kernel improved the two-seed mean under the same backlog policy by 0.962 ms, with opposite signs in the two seeds. That policy still took 6.741 ms longer than the cap-16 release. Further 24-row kernel or admission changes would need to move weighted E2E by more than this observed gap. The scorer hash for the grouped build was `4c2a9c07df01fefc9a1d2b438aa0f960f8f81bf1b568b7a54aeb13f4c03440bf`. Apply the backlog patch and then the grouped Q/K/V patch to `b38deb8` to reproduce.
+
 ## Reproduction
 
 Start from the repository root, check both Slurm queues before each allocation, and build snapshots on compute nodes. The control executable is the archived `11829d0` in `obj/validation/round-four/expert-packed`. The masked source is `b38deb8` on `codex/expert-padding-rows`. Create the following directories only for a fresh reproduction.
