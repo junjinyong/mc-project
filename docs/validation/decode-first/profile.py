@@ -28,10 +28,16 @@ for index, (begin, end) in enumerate(windows, 1):
         if len(ops) not in (3, 9) or "pack_activation_tiles" not in ops[0][2]:
             raise ValueError("unexpected Q/K/V sequence")
         qkv += ops[-1][1] - ops[0][0]
+    activations = [i for i, (_, _, name) in enumerate(nodes) if "activate_experts" in name]
+    if len(activations) != 32:
+        raise ValueError("incomplete expert stack")
     expert = []
-    for mode in (1, 2):
-        times = [b-a for a, b, name in nodes if f"Projection){mode}>" in name]
-        if len(times) != 32:
-            raise ValueError("incomplete expert projections")
-        expert.append(sum(times))
+    for offset in (-1, 1):
+        duration = 0
+        for i in activations:
+            a, b, name = nodes[i+offset]
+            if "native_expert" not in name and "tensor_core_projection" not in name:
+                raise ValueError(f"unexpected expert product: {name}")
+            duration += b-a
+        expert.append(duration)
     print(index, len(nodes), *(f"{v/1e6:.6f}" for v in (graph, busy, graph-busy, qkv, *expert)), sep="\t")

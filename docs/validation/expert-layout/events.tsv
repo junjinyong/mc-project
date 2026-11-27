@@ -1,0 +1,3 @@
+job	order	seed	label	nodes	sha256	weighted_ms	mismatches	samples	graph_ms	forward_ms	weighted_decode_ms	ready_ms
+103530	1	42	gpu-grouped	b[5-6]	658e3fb4d8a48ebac223e9c2b86d9df4e678c1f0099f1782b00506cb0c1f1df8	124.993209	0	75	9.721213	10.227823	65.160318	19.047607
+103530	2	42	gpu-expert	b[5-6]	da1b0b46e72ac55622f512349870e6f40e6f4436d3f26363c8e5b7aa627efd18	113.925001	0	74	8.730865	9.158061	59.118584	15.311822

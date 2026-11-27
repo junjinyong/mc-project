@@ -2,7 +2,7 @@
 # Each allocation runs an ordered list of seed/executable pairs.
 set -euo pipefail
 root="$PWD/obj/validation"
-out="$root/decode-first/runs/${SLURM_JOB_ID:?use Slurm}"
+out="${MC_COMPARE_ROOT:-$root/decode-first/runs}/${SLURM_JOB_ID:?use Slurm}"
 mkdir -p "$out"
 export MC_BATCH_SIZE=16 MC_PREFILL_BATCH=16 MC_PREFIX_CACHE=fifo
 export UCX_TLS=rc,sm,self UCX_NET_DEVICES=mlx5_0:1 UCX_MEMTYPE_CACHE=n
@@ -13,6 +13,7 @@ for spec in "$@"; do
     case "$label" in
         base) exe="$root/round-four/release/main" ;;
         gpu-base) exe="$root/seed42-phases/gpu/main" ;;
+        gpu-expert) exe="$root/expert-layout/gpu-packed/main" ;;
         grouped|gpu-grouped) exe="$root/decode-first/$label/main" ;;
         *) exit 2 ;;
     esac

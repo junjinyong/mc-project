@@ -1,0 +1,4 @@
+Job 103518, candidate 11829d0, all 32 layers and 16 experts
+w1 tiles=3670016 compact=3623963 weights=939524096 mismatches=0
+w3 tiles=3670016 compact=3626520 weights=939524096 mismatches=0
+w2 tiles=3670016 compact=3625279 weights=939524096 mismatches=0
