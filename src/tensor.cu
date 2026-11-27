@@ -850,7 +850,15 @@ __device__ __forceinline__ uint4 expert_fragment(const ExpertWeightView& view, i
                       expand_expert_pair(z,pair_base),expand_expert_pair(w,pair_base));
 }
 
-template<bool gate_up>
+// In the native A fragment, x/z belong to this lane's low row and y/w
+// belong to the row eight places above it. All lanes still execute MMA.
+__device__ __forceinline__ uint4 read_live_fragment(const uint4* x, int low_row, int live) {
+    if (low_row+8 < live) return *x;
+    if (low_row < live) return make_uint4(x->x,0,x->z,0);
+    return make_uint4(0,0,0,0);
+}
+
+template<bool gate_up, bool masked>
 __global__ void native_expert(const uint4* input, float* partial, int nt, int kt, int capacity,
                               const ExpertTile* jobs, const int* count, const PackedExperts* weights) {
     const int m = blockIdx.y;
@@ -858,6 +866,7 @@ __global__ void native_expert(const uint4* input, float* partial, int nt, int kt
     const int n = blockIdx.x*4 + threadIdx.x/32, lane=threadIdx.x%32;
     const int e = jobs[m].expert;
     const ExpertWeightView view = gate_up ? (n<nt/2 ? weights->gate[e] : weights->up[e]) : weights->down[e];
+    const int live = masked ? jobs[m].count : 16;
     const int weight_offset = (gate_up ? n%(nt/2) : n)*kt;
     const int first = blockIdx.z*kt/gridDim.z, end = (blockIdx.z+1)*kt/gridDim.z;
     float total[8]{};
@@ -866,7 +875,8 @@ __global__ void native_expert(const uint4* input, float* partial, int nt, int kt
         for (int k=chunk; k<min(chunk+8,end); ++k) {
             const uint4 b = expert_fragment(view,weight_offset+k,lane);
             const uint4* x = input+(m*kt+k)*64+lane;
-            const uint4 a=x[0], residual=x[32];
+            const uint4 a = masked ? read_live_fragment(x,lane/4,live) : x[0];
+            const uint4 residual = masked ? read_live_fragment(x+32,lane/4,live) : x[32];
             mma_16x8(high,a,b.x,b.y);
             mma_16x8(high+4,a,b.z,b.w);
             mma_16x8(low,residual,b.x,b.y);
@@ -879,8 +889,10 @@ __global__ void native_expert(const uint4* input, float* partial, int nt, int kt
     #pragma unroll
     for (int half=0; half<2; ++half) {
         const float* v=total+half*4;
-        *reinterpret_cast<float2*>(out+half*8) = make_float2(v[0],v[1]);
-        *reinterpret_cast<float2*>(out+half*8+128) = make_float2(v[2],v[3]);
+        if (!masked || lane/4 < live)
+            *reinterpret_cast<float2*>(out+half*8) = make_float2(v[0],v[1]);
+        if (!masked || lane/4+8 < live)
+            *reinterpret_cast<float2*>(out+half*8+128) = make_float2(v[2],v[3]);
     }
 }
 
@@ -1089,12 +1101,14 @@ PackedWeightView PackedMatrix::view() const {
 namespace {
 // Reorder real token rows into expert tiles and preserve a second FP16
 // component for the residual of each FP32 activation.
+template<bool masked>
 __global__ void pack_expert_inputs(const ExpertTile* tiles, const int* count,
                                    const float* x, __half* packed) {
     constexpr int k = mc26::HIDDEN_SIZE;
     const int tile = blockIdx.y, row = blockIdx.x / (k / 256);
     if (tile >= *count) return;
     const int col = blockIdx.x % (k / 256) * 256 + threadIdx.x;
+    if (masked && row>=tiles[tile].count) return;
     const float value = row < tiles[tile].count ? x[(tiles[tile].slot[row] / 2) * k + col] : 0.0f;
     const int offset = (tile * (k/16) + col/16)*512 + mma_lane_offset<true>(row,col);
     const __half hi = __float2half_rn(value);
@@ -1102,6 +1116,7 @@ __global__ void pack_expert_inputs(const ExpertTile* tiles, const int* count,
     packed[offset+256] = __float2half_rn(value - __half2float(hi));
 }
 
+template<bool masked>
 __global__ void activate_experts(const ExpertTile* jobs, const int* count, const PackedExperts* weights,
                                  const float* partial, __half* middle, int capacity, int splits) {
     constexpr int n = mc26::EXPERT_INTERMEDIATE_SIZE, stride = 2*n;
@@ -1109,6 +1124,7 @@ __global__ void activate_experts(const ExpertTile* jobs, const int* count, const
     if (tile >= *count) return;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int row = i/n, col = i%n, expert = jobs[tile].expert;
+    if (masked && row>=jobs[tile].count) return;
     const int off = tile*16*stride + (col/16)*256 + row*16 + col%16;
     float sum = 0.0f, up = 0.0f;
     for (int s=0; s<splits; ++s) {
@@ -1145,7 +1161,8 @@ __global__ void combine_down(const ExpertTile* jobs, const PackedExperts* weight
 }
 }
 
-void tensor_ops::project_experts(const ExpertTile* jobs, const int* count, int capacity,
+template<bool masked>
+static void run_experts(const ExpertTile* jobs, const int* count, int capacity,
                                  const PackedExperts* weights, const float* input, float* output,
                                  const int* packed_rows, int rows, bool residual) {
     constexpr int hidden = mc26::HIDDEN_SIZE, inner = mc26::EXPERT_INTERMEDIATE_SIZE;
@@ -1154,14 +1171,21 @@ void tensor_ops::project_experts(const ExpertTile* jobs, const int* count, int c
     cuda_ops::DeviceBuffer<__half> packed(std::size_t(capacity)*16*hidden*2),
                                    middle(std::size_t(capacity)*16*inner*2);
     cuda_ops::DeviceBuffer<float> partial(std::size_t(capacity)*16*std::max(splits*2*inner,hidden));
-    pack_expert_inputs<<<dim3(16*hidden/256,capacity),256,0,cuda_ops::forward_stream()>>>(jobs,count,input,packed.get());
-    native_expert<true><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
+    pack_expert_inputs<masked><<<dim3(16*hidden/256,capacity),256,0,cuda_ops::forward_stream()>>>(jobs,count,input,packed.get());
+    native_expert<true,masked><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
         reinterpret_cast<const uint4*>(packed.get()),partial.get(),gate_tiles,hidden/16,capacity,jobs,count,weights);
-    activate_experts<<<dim3(16*inner/256,capacity),256,0,cuda_ops::forward_stream()>>>(
+    activate_experts<masked><<<dim3(16*inner/256,capacity),256,0,cuda_ops::forward_stream()>>>(
         jobs,count,weights,partial.get(),middle.get(),capacity,splits);
-    native_expert<false><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
+    native_expert<false,masked><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
         reinterpret_cast<const uint4*>(middle.get()),partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
     combine_down<<<(rows*hidden+255)/256,256,0,cuda_ops::forward_stream()>>>(
         jobs,weights,packed_rows,partial.get(),output,rows*hidden,residual);
     cuda_ops::check(cudaGetLastError(), "tensor core expert projections");
+}
+
+void tensor_ops::project_experts(const ExpertTile* jobs, const int* count, int capacity,
+                                 const PackedExperts* weights, const float* input, float* output,
+                                 const int* packed_rows, int rows, bool residual) {
+    if (rows<=16) run_experts<true>(jobs,count,capacity,weights,input,output,packed_rows,rows,residual);
+    else run_experts<false>(jobs,count,capacity,weights,input,output,packed_rows,rows,residual);
 }
