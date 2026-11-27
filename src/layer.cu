@@ -408,7 +408,7 @@ __global__ void make_routed_tiles(const int* selected, int choices, ExpertTile* 
 }
 
 struct PhiMoE::DeviceWeights {
-    std::array<PackedMatrix, 3 * mc26::NUM_EXPERTS> packed;
+    std::array<PackedExpertMatrix, 3 * mc26::NUM_EXPERTS> packed;
     cuda_ops::DeviceBuffer<PackedExperts> table{1};
     int device;
     void project(const float* input, const float* router, float* output, std::size_t rows, bool residual) const {
@@ -441,7 +441,7 @@ PhiMoE::PhiMoE(const ModelLoader& loader, std::size_t layer_idx) {
             auto& expert = experts_[e];
             auto pack = [&](ModelWeight& weight, int index) {
                 auto& dest = device->packed[3 * e + index];
-                dest = PackedMatrix(TensorInput(weight));
+                dest = PackedExpertMatrix(TensorInput(weight));
                 weight.release_device_copy();
                 return dest.view();
             };

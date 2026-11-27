@@ -151,8 +151,24 @@ struct ProjectionOutput {
     const float* bias;
     float* output;
 };
+struct ExpertWeightView {
+    const void* data;
+    const unsigned short* base;
+    float inverse_scale;
+};
+
+class PackedExpertMatrix {
+public:
+    PackedExpertMatrix() = default;
+    explicit PackedExpertMatrix(TensorInput matrix);
+    ExpertWeightView view() const;
+private:
+    struct Storage;
+    std::shared_ptr<const Storage> storage_;
+};
+
 struct PackedExperts {
-    PackedWeightView gate[16], up[16], down[16];
+    ExpertWeightView gate[16], up[16], down[16];
 };
 // Tile-major FP16 storage and FP32 accumulation for model projections.
 class PackedMatrix {

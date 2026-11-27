@@ -796,6 +796,94 @@ __device__ __forceinline__ void project_tile(const __half* input, const __half* 
                             total,16,wmma::mem_row_major);
 }
 
+// Convert each native MMA tile in place. A warp owns all 256 weights.
+__global__ void encode_expert_tiles(unsigned* words, unsigned short* bases) {
+    const int tile = blockIdx.x*blockDim.x/32 + threadIdx.x/32;
+    const int lane = threadIdx.x%32;
+    unsigned* data = words + tile*128;
+    const uint4 raw = reinterpret_cast<uint4*>(data)[lane];
+    unsigned part[4] = {raw.x, raw.y, raw.z, raw.w};
+    unsigned smallest = 0x7fff, largest = 0, low = 0;
+    #pragma unroll
+    for (int i=0; i<4; ++i) {
+        const unsigned a = part[i]&0x7fff, b = (part[i]>>16)&0x7fff;
+        smallest = min(smallest, min(a,b));
+        largest = max(largest, max(a,b));
+        low |= a|b;
+    }
+    #pragma unroll
+    for (int offset=16; offset; offset/=2) {
+        smallest = min(smallest, __shfl_xor_sync(0xffffffff,smallest,offset));
+        largest = max(largest, __shfl_xor_sync(0xffffffff,largest,offset));
+    }
+    const bool compact = __all_sync(0xffffffff,(low&7)==0) && largest-smallest<=0x3ff8;
+    if (lane==0) bases[tile] = compact ? smallest : 0xffff;
+    if (compact) {
+        const unsigned base = smallest*0x10001u;
+        #pragma unroll
+        for (int i=0; i<4; ++i)
+            part[i] = (part[i]&0x80008000u) | (((part[i]&0x7fff7fffu)-base)<<1);
+        const unsigned mask = 0x000f000fu;
+        part[0] |= (part[3]>>4)&mask;
+        part[1] |= (part[3]>>8)&mask;
+        part[2] |= (part[3]>>12)&mask;
+    }
+    __syncwarp();
+    reinterpret_cast<uint2*>(data)[lane] = make_uint2(part[0],part[1]);
+    data[64+lane] = part[2];
+    if (!compact) data[96+lane] = part[3];
+}
+
+__device__ __forceinline__ unsigned expand_expert_pair(unsigned code, unsigned base) {
+    return ((code&0x80008000u) | ((code>>1)&0x3ff83ff8u)) + base;
+}
+
+__device__ __forceinline__ uint4 expert_fragment(const ExpertWeightView& view, int tile, int lane) {
+    const unsigned* data = static_cast<const unsigned*>(view.data) + tile*128;
+    const uint2 xy = reinterpret_cast<const uint2*>(data)[lane];
+    const unsigned z = data[64+lane], base = view.base[tile];
+    if (base==0xffff) return make_uint4(xy.x,xy.y,z,data[96+lane]);
+    constexpr unsigned mask = 0x000f000fu;
+    const unsigned w = ((xy.x&mask)<<4) | ((xy.y&mask)<<8) | ((z&mask)<<12);
+    const unsigned pair_base = base*0x10001u;
+    return make_uint4(expand_expert_pair(xy.x,pair_base),expand_expert_pair(xy.y,pair_base),
+                      expand_expert_pair(z,pair_base),expand_expert_pair(w,pair_base));
+}
+
+template<bool gate_up>
+__global__ void native_expert(const uint4* input, float* partial, int nt, int kt, int capacity,
+                              const ExpertTile* jobs, const int* count, const PackedExperts* weights) {
+    const int m = blockIdx.y;
+    if (m >= *count) return;
+    const int n = blockIdx.x*4 + threadIdx.x/32, lane=threadIdx.x%32;
+    const int e = jobs[m].expert;
+    const ExpertWeightView view = gate_up ? (n<nt/2 ? weights->gate[e] : weights->up[e]) : weights->down[e];
+    const int weight_offset = (gate_up ? n%(nt/2) : n)*kt;
+    const int first = blockIdx.z*kt/gridDim.z, end = (blockIdx.z+1)*kt/gridDim.z;
+    float total[8]{};
+    for (int chunk=first; chunk<end; chunk+=8) {
+        float high[8]{}, low[8]{};
+        for (int k=chunk; k<min(chunk+8,end); ++k) {
+            const uint4 b = expert_fragment(view,weight_offset+k,lane);
+            const uint4* x = input+(m*kt+k)*64+lane;
+            const uint4 a=x[0], residual=x[32];
+            mma_16x8(high,a,b.x,b.y);
+            mma_16x8(high+4,a,b.z,b.w);
+            mma_16x8(low,residual,b.x,b.y);
+            mma_16x8(low+4,residual,b.z,b.w);
+        }
+        #pragma unroll
+        for (int i=0; i<8; ++i) total[i] += high[i]+low[i];
+    }
+    float* out = partial+((blockIdx.z*capacity+m)*nt+n)*256+(lane/4)*16+(lane%4)*2;
+    #pragma unroll
+    for (int half=0; half<2; ++half) {
+        const float* v=total+half*4;
+        *reinterpret_cast<float2*>(out+half*8) = make_float2(v[0],v[1]);
+        *reinterpret_cast<float2*>(out+half*8+128) = make_float2(v[2],v[3]);
+    }
+}
+
 enum class Projection { dense, expert_gate_up, expert_down };
 
 template<Projection mode>
@@ -892,15 +980,46 @@ struct PackedMatrix::Storage {
     float inverse_scale = 1.0f;
 };
 
-PackedMatrix::PackedMatrix(TensorInput matrix) {
-    if (!matrix.device_data || matrix.host.ndim() != 2) return;
-    const int n = matrix.host.size(0), k = matrix.host.size(1);
-    if (n % 16 || k % 16 || !n || !k) return;
+namespace {
+float weight_scale(TensorInput matrix) {
     float maximum = 0;
     for (std::size_t i=0; i<matrix.host.size(); ++i) maximum = std::max(maximum, std::abs(matrix.host[i]));
     int exponent = 0;
     std::frexp(maximum, &exponent);
-    const float scale = std::ldexp(1.0f, std::clamp(14-exponent,-80,80));
+    return std::ldexp(1.0f, std::clamp(14-exponent,-80,80));
+}
+}
+
+struct PackedExpertMatrix::Storage {
+    explicit Storage(size_t count) : weight(count), base(count/256) {}
+    cuda_ops::DeviceBuffer<__half> weight;
+    cuda_ops::DeviceBuffer<unsigned short> base;
+    float inverse_scale;
+};
+
+PackedExpertMatrix::PackedExpertMatrix(TensorInput matrix) {
+    const int n = matrix.host.size(0), k = matrix.host.size(1);
+    const size_t count = matrix.host.size();
+    if (!matrix.device_data || !count || n%16 || k%16)
+        throw std::invalid_argument("unsupported expert shape");
+    const float scale = weight_scale(matrix);
+    auto storage = std::make_shared<Storage>(count);
+    storage->inverse_scale = 1.f/scale;
+    pack_matrix_tiles<true><<<count/256,256>>>(matrix.device_data,storage->weight.get(),n,k,scale);
+    encode_expert_tiles<<<count/256,32>>>(reinterpret_cast<unsigned*>(storage->weight.get()),storage->base.get());
+    cuda_ops::check(cudaGetLastError(),"pack exact expert weights");
+    storage_=std::move(storage);
+}
+
+ExpertWeightView PackedExpertMatrix::view() const {
+    return {storage_->weight.get(),storage_->base.get(),storage_->inverse_scale};
+}
+
+PackedMatrix::PackedMatrix(TensorInput matrix) {
+    if (!matrix.device_data || matrix.host.ndim() != 2) return;
+    const int n = matrix.host.size(0), k = matrix.host.size(1);
+    if (n % 16 || k % 16 || !n || !k) return;
+    const float scale = weight_scale(matrix);
     constexpr int hidden = mc26::HIDDEN_SIZE, query = mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM;
     const bool prefill_qo = ((n == query && k == hidden) || (n == hidden && k == query)) && n%128 == 0;
     auto storage = std::make_shared<Storage>(matrix.host.size(), prefill_qo);
@@ -977,7 +1096,7 @@ __global__ void pack_expert_inputs(const ExpertTile* tiles, const int* count,
     if (tile >= *count) return;
     const int col = blockIdx.x % (k / 256) * 256 + threadIdx.x;
     const float value = row < tiles[tile].count ? x[(tiles[tile].slot[row] / 2) * k + col] : 0.0f;
-    const int offset = (tile * (k/16) + col/16)*512 + row*16 + col%16;
+    const int offset = (tile * (k/16) + col/16)*512 + mma_lane_offset<true>(row,col);
     const __half hi = __float2half_rn(value);
     packed[offset] = hi;
     packed[offset+256] = __float2half_rn(value - __half2float(hi));
@@ -1000,7 +1119,7 @@ __global__ void activate_experts(const ExpertTile* jobs, const int* count, const
     sum *= weights->gate[expert].inverse_scale;
     up *= weights->up[expert].inverse_scale;
     const float value = (sum / (1.0f + static_cast<float>(exp(-double(sum))))) * up;
-    const int index = (tile*(n/16)+col/16)*512 + row*16 + col%16;
+    const int index = (tile*(n/16)+col/16)*512 + mma_lane_offset<true>(row,col);
     const __half hi = __float2half_rn(value);
     middle[index] = hi;
     middle[index+256] = __float2half_rn(value - __half2float(hi));
@@ -1036,12 +1155,12 @@ void tensor_ops::project_experts(const ExpertTile* jobs, const int* count, int c
                                    middle(std::size_t(capacity)*16*inner*2);
     cuda_ops::DeviceBuffer<float> partial(std::size_t(capacity)*16*std::max(splits*2*inner,hidden));
     pack_expert_inputs<<<dim3(16*hidden/256,capacity),256,0,cuda_ops::forward_stream()>>>(jobs,count,input,packed.get());
-    tensor_core_projection<Projection::expert_gate_up><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
-        packed.get(),nullptr,partial.get(),gate_tiles,hidden/16,capacity,jobs,count,weights);
+    native_expert<true><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
+        reinterpret_cast<const uint4*>(packed.get()),partial.get(),gate_tiles,hidden/16,capacity,jobs,count,weights);
     activate_experts<<<dim3(16*inner/256,capacity),256,0,cuda_ops::forward_stream()>>>(
         jobs,count,weights,partial.get(),middle.get(),capacity,splits);
-    tensor_core_projection<Projection::expert_down><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
-        middle.get(),nullptr,partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
+    native_expert<false><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
+        reinterpret_cast<const uint4*>(middle.get()),partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
     combine_down<<<(rows*hidden+255)/256,256,0,cuda_ops::forward_stream()>>>(
         jobs,weights,packed_rows,partial.get(),output,rows*hidden,residual);
     cuda_ops::check(cudaGetLastError(), "tensor core expert projections");
