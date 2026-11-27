@@ -31,7 +31,7 @@ def read_events(directory):
     return events, max(rtt for rtt, _ in best.values()) / 2000
 
 
-def analyze(directory, metric):
+def analyze(directory, metric, on_request=None):
     events, half_rtt_us = read_events(directory)
     seen, assigned, submits = {}, {}, {}
     waves, completed = {}, {}
@@ -131,6 +131,9 @@ def analyze(directory, metric):
         # Only handoff and result cross clocks. Preserve signed estimates inside the RTT tolerance.
         assert min(parts.values()) >= -max(.05, half_rtt_us/1000 + .02), (rid, parts, half_rtt_us)
         assert abs(submit-visible - sum(parts.values())) < 1e-6
+        if on_request is not None:
+            on_request(rid, priority, dispatch, submit, start, done, slot,
+                       initial_size[batch], parts, forwards[batch])
         for name, value in {**parts, **sub}.items():
             totals[name] += priority * value
         by_worker[batch[0]].append((priority, parts))

@@ -1,0 +1,10 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -1255,6 +1255,6 @@
+ void tensor_ops::project_experts(const ExpertTile* jobs, const int* count, int capacity,
+                                  const PackedExperts* weights, const float* input, float* output,
+                                  const int* packed_rows, int rows, bool residual) {
+-    if (rows<=16) run_experts<true>(jobs,count,capacity,weights,input,output,packed_rows,rows,residual);
++    if (rows<=16 || rows==24) run_experts<true>(jobs,count,capacity,weights,input,output,packed_rows,rows,residual);
+     else run_experts<false>(jobs,count,capacity,weights,input,output,packed_rows,rows,residual);
+ }

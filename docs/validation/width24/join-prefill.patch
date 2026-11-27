@@ -1,0 +1,16 @@
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -584,7 +584,12 @@
+ void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
+                                    PrefixHistory& history, LogitTransfer& transfer,
+                                    const Completion& complete, const Refill& refill) const {
+-    const auto prefill_limit = batch_limit("MC_PREFILL_BATCH", 1);
++    auto prefill_limit = batch_limit("MC_PREFILL_BATCH", 1);
++    if (inputs.size() == backlog_cap && prefill_limit == ordinary_cap) {
++        std::size_t prompt_rows = 0;
++        for (const auto& prompt : inputs) prompt_rows += prompt.size();
++        if (prompt_rows <= mc26::MAX_POSITION_EMBEDDINGS) prefill_limit = backlog_cap;
++    }
+     // Both waves own their requests until completion. Active pointers survive late admission.
+     std::array<std::vector<Request>, 2> waves;
+     std::vector<Request*> active;
