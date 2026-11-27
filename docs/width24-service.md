@@ -16,6 +16,19 @@ Each column below averages four paired worker traces. Within each run we weight 
 - The other **796 requests** improved from **105.72 to 101.27 ms**. Their time to dispatch fell from 18.58 to 14.59 ms. Group membership is determined in the candidate run and the same IDs are followed back to the control.
 - Burst arrivals averaged **129.81 → 138.50 ms** and background arrivals **80.77 → 84.16 ms**. The single-GPU full-width profile measured 1,789 → 2,103 decode tokens/s, but each token step took 8.94 → 11.41 ms. Faster service of the queue in aggregate can therefore coexist with slower sequential generation for the requests actually widened. The earlier single-GPU sample used the release kernels at both widths.
 
+### How long the queue stayed deep at width 16
+
+Across the four release traces, 141–150 arrived requests were waiting for assignment at the peak. The queue held at least 64 for 171–231 ms of a 1.55 s run (11.0–14.9%). Its time average was 20.1–21.4 requests. Thus a wider batch could help at repeated peaks, while the measured dispatch-time saving was limited over the whole run. These traces describe the current release. Attributing the queue depth to earlier optimizations would require the same measurement on an earlier revision.
+
+| Trace job | Seed | Peak unassigned | Time with at least 64 (ms) | Share of elapsed time |
+| --- | ---: | ---: | ---: | ---: |
+| 103993 | 42 | 150 | 206.60 | 13.33% |
+| 103993 | 73 | 146 | 231.30 | 14.90% |
+| 103994 | 42 | 149 | 170.79 | 11.01% |
+| 103994 | 73 | 141 | 193.99 | 12.50% |
+
+To reproduce, use the release traces and the aligned arrival-to-dispatch durations from `read_run` in the trace analyzer. Add one at each scheduled arrival and subtract one at its rank-0 dispatch. Sum the durations of intervals with at least 64 outstanding requests and divide by the evaluator's elapsed time. This counts all arrived, unassigned requests, including those the host has yet to dequeue. [Trace analyzer](validation/width24/service.py)
+
 ## Two changes tested
 
 **Joint prefill.** We expected removing the sibling prefill wait to improve weighted E2E, unless the extra work in each request's own forward or changes in admission absorbed the gain. We allowed a fresh batch of exactly 24 to prefill together when its combined prompt rows fit the existing packed-forward limit. Larger inputs retain the split. A separate two-seed trace on job 104010 showed that sibling wait fell **6.23 → 0.00 ms** across all requests. Own prefill rose **20.06 → 22.85 ms**, time to dispatch **18.36 → 19.68 ms**, and mixed forwards **5.20 → 6.59 ms**. The traced score improved **119.48 → 118.37 ms**. Requests widened by the joined candidate still spent **80.10 ms** in pure decode. The measured mechanism and the uninstrumented scoring runs below use independent allocations. [Candidate patch](validation/width24/join-prefill.patch)
