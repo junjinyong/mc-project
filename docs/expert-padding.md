@@ -109,6 +109,20 @@ Relative to its own matched 16/16 control, 24/24 raised the two-seed mean by 13.
 
 For an individual reproduction, use `MC_BATCH_SIZE=24 MC_PREFILL_BATCH=24 ./run.sh -v -n 1024 --seed 42 -o /dev/null` and substitute the cap and seed from the table. For paired scoring, keep the table's two seeds and their run order within each two-node allocation, using the MPI options from `run.sh`. All eight runs used executable SHA-256 `4a2e0a97b5a4cc7face026a75dc0d93e3d7be4c97166026f564c6aee6336892a`.
 
+### Larger initial batches under backlog
+
+The control dispatches the highest-priority requests already available, up to 16, and permits one refill of an initially partial batch after two forwards. The hypothesis was that admitting eight more requests only under sustained load could shorten the queue enough to compensate for slower forwards. The candidate counts all ready requests after dequeue. At an initial dispatch with at least 64 waiting, it takes 24 immediately. Otherwise it follows the control. Prefill stays capped at 16 (a group of 24 starts as 16 + 8), the decoder can replay graphs at both 16 and 24, and partial-batch refill follows the control. The threshold was chosen from the baseline backlog observations and does not use the evaluator's burst labels. This tests one threshold at the instant of dispatch.
+
+| Seed | Control weighted E2E (ms) | Backlog policy (ms) | Extra latency (ms) | Enlarged batches |
+| ---: | ---: | ---: | ---: | ---: |
+| 42 | 110.789 | 120.121 | 9.333 | 11 |
+| 73 | 114.330 | 122.951 | 8.620 | 9 |
+| Mean | 112.560 | 121.536 | 8.976 | 10 |
+
+Both arms had zero mismatches in 2,048 requests each. Job 103901 on b5/b6 ran control then candidate for seed 42 and reversed their order for seed 73. The eight-GPU evaluator used one rank per GPU, 1,024 requests per seed, FIFO and no warm-up. Retain the 16/16 release. To reproduce, apply the [candidate patch](validation/expert-padding/backlog-cap.patch) to an isolated `b38deb8` snapshot, build it on a compute node, and run `bash docs/validation/round-four/evaluate.sh 42/real-rows 42/queue64-b24 73/queue64-b24 73/real-rows` in a two-node exclusive allocation with those snapshot labels. The candidate binary SHA-256 was `f5ace07fbab9a98865ebba831b85293c2aec4430c357c51e543da382449cfcea`.
+
+Job 103911 separately logged rank-0 submission timestamps on seed 42 in control/candidate/candidate/control order. Burst arrivals averaged **129.91 → 140.91 ms**, and background arrivals **78.39 → 82.93 ms**. Across the first 100 ms following each of the three bursts in both runs, submissions fell from 716 to 673, or **1,193 → 1,122 requests/s**. Each trace passed validation and reconstructed the printed score within 0.05 ms when aligned to the last submission and evaluator elapsed time. The diagnostic measures the policy's net effect. To explain it, profile time per pure decode step at 16 and 24, followed by the separate prefill chunks and priority-weighted dispatch delays. Width 24 needs a step shorter than 1.5 times the width-16 step to increase pure decode tokens/s.
+
 ## Reproduction
 
 Start from the repository root, check both Slurm queues before each allocation, and build snapshots on compute nodes. The control executable is the archived `11829d0` in `obj/validation/round-four/expert-packed`. The masked source is `b38deb8` on `codex/expert-padding-rows`. Create the following directories only for a fresh reproduction.

@@ -1,0 +1,70 @@
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -8,6 +8,7 @@
+ #include <mpi.h>
+ #include <algorithm>
+ #include <charconv>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <future>
+@@ -19,6 +20,9 @@
+ namespace {
+ enum MessageTag { prompt_tag, tokens_tag, logits_tag, credit_tag, refill_tag, late_tokens_tag, late_logits_tag };
+ constexpr std::size_t refill_step = 2;
++constexpr std::size_t ordinary_cap = 16;
++constexpr std::size_t backlog_cap = 24;
++constexpr std::size_t backlog_threshold = 64;
+
+ // Both ranks must agree whether this batch will send exactly one credit, even on early EOS.
+ bool can_refill(std::size_t initial, std::size_t limit, std::size_t steps) {
+@@ -170,7 +174,8 @@
+
+     bool prepare(std::size_t rows, std::size_t layer_count) {
+         if (!rows || rows > max_rows || layer_count != mc26::NUM_LAYERS) return false;
+-        if (rows != limit_ && rows != 1 && rows != 2 && rows != 4 && rows != 8) return false;
++        const bool backlog_width = limit_ == ordinary_cap && rows == backlog_cap;
++        if (!backlog_width && rows != limit_ && rows != 1 && rows != 2 && rows != 4 && rows != 8) return false;
+         if (!storage_) storage_ = std::make_unique<Storage>();
+         return true;
+     }
+@@ -477,6 +482,8 @@
+     // preserves arrival order among requests of equal priority and length.
+     std::map<std::pair<int, std::size_t>, std::deque<Prompt>> ready;
+     std::mutex mutex;
++    std::size_t ready_count = 0;
++    std::size_t enlarged_batches = 0;
+
+     bool take(std::size_t limit, std::vector<std::vector<int>>& inputs, std::vector<std::size_t>& ids,
+               bool nonblocking = false) {
+@@ -494,9 +501,14 @@
+             std::vector<std::size_t> arriving_ids;
+             std::vector<int> priorities;
+             online_dequeue_requests(arrivals, arriving_ids, priorities, std::max(limit, pending));
++            ready_count += arrivals.size();
+             for (std::size_t i = 0; i < arrivals.size(); ++i)
+                 ready[{-priorities[i], arrivals[i].size()}].push_back({std::move(arrivals[i]), arriving_ids[i]});
+         }
++        if (!nonblocking && limit == ordinary_cap && ready_count >= backlog_threshold) {
++            limit = backlog_cap;
++            ++enlarged_batches;
++        }
+         while (!ready.empty() && ids.size() < limit) {
+             auto first = ready.begin();
+             auto& bucket = first->second;
+@@ -505,6 +517,7 @@
+             bucket.pop_front();
+             if (bucket.empty()) ready.erase(first);
+         }
++        ready_count -= ids.size();
+         return !ids.empty();
+     }
+ };
+@@ -565,6 +578,7 @@
+                                             this, std::ref(queue), peer, max_new_tokens, limit));
+     serve_queue(queue, 0, max_new_tokens, limit);
+     for (auto& dispatcher : dispatchers) dispatcher.get();
++    std::fprintf(stderr, "Backlog batches of 24: %zu\n", queue.enlarged_batches);
+ }
+
+ void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
