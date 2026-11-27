@@ -65,6 +65,19 @@ Complete times are the medians of four separate CUDA-event observations per arm,
 
 A separate seed-42 CUDA-event probe sampled steady width-16 decode across all eight workers in control/mask/mask/control order on b1/b3 (job 103724). Averaging the two runs per build, the 32-layer device graph took **8.698 → 8.474 ms** per forward (154 control and 152 masked samples, **0.224 ms saved**). The fixed-layer extrapolation above is larger than this online measurement. Complete sampled forwards averaged 9.149 → 8.891 ms. Across each full traced invocation, priority-weighted pure decode time fell from 58.828 to 57.635 ms per request. The separately observed ready-to-assignment interval rose from 15.022 to 16.575 ms. These instrumented runs have their own batch composition and cannot establish the uninstrumented score. [Device samples and weighted phases](validation/expert-padding/events.tsv)
 
+## Burst and background arrivals
+
+We regrouped the two masked seed-42 traces from job 103724 by scheduled arrival. The offline analysis joined request IDs to the evaluator's generated burst labels and checked all 1,024 priorities in each trace. Each cell averages the two runs after weighting requests by priority within the cohort. A request retains its arrival cohort until submission, even when its decode extends past a burst.
+
+| Arrival cohort | Requests | Scheduled arrivals/s | Rank 0 first sees request to dispatch (ms) | Pure prefill (ms) | Mixed prefill/decode (ms) | Pure decode (ms) | Of pure decode, at width 16 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Three bursts | 656 | 3,382–3,405 | 24.6 | 24.0 | 4.8 | 62.2 | 56.9 |
+| Background | 368 | 282 | 1.8 | 13.7 | 6.9 | 49.2 | 16.3 |
+
+The table attributes elapsed forward time to participating requests. The evaluator also counts time before rank 0 first sees the request, handoff, gaps and result return. Burst arrivals accounted for 65% of priority weight and 96% of weighted ready-to-dispatch time. For 24.3 of the 24.6 ms of mean burst waiting, all eight workers had outstanding assignments, measured on rank 0 from dispatch to the last submission in a batch. This measures assigned work and includes its result return. Within bursts, requests of priority 5 or higher waited 1.4 ms for dispatch, compared with 33.4 ms for lower priorities.
+
+Shortening a width-16 decode step would serve two purposes during a burst. The requests already assigned would finish their sequential token steps sooner, and the workers could accept queued work sooner. For background arrivals, two-thirds of pure decode time was at widths below 16 and the average dispatch wait was already under 2 ms. Forward latency at the batch sizes that form naturally is the stronger target there.
+
 ## Reproduction
 
 Start from the repository root, check both Slurm queues before each allocation, and build snapshots on compute nodes. The control executable is the archived `11829d0` in `obj/validation/round-four/expert-packed`. The masked source is `b38deb8` on `codex/expert-padding-rows`. Create the following directories only for a fresh reproduction.
