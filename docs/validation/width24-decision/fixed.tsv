@@ -1,0 +1,8 @@
+job	kernel	shape	baseline_us	candidate_us	candidate_minus_baseline_us	fp32_values	max_abs
+105360	gate-k4	distributed	186.4450	201.7285	15.2835	98304	1.78813934e-07
+105360	gate-k4	concentrated	127.3310	86.2465	-41.0845	98304	2.38418579e-07
+105365	merge-qkv	merge-qkv	67.4240	52.1295	-15.2945	73728	1.90734863e-06
+105369	o-reuse	o-reuse	45.3735	46.7840	1.4105	98304	0
+105394	vocabulary	vocabulary	487.9510	447.7280	-40.2230	769536	0
+105432	gate-cta	distributed	187.0080	183.3220	-3.6860	98304	0
+105432	gate-cta	concentrated	127.5115	122.5730	-4.9385	98304	0
