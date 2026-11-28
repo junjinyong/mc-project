@@ -1,0 +1,66 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -954,5 +954,5 @@
+
+ constexpr int wide_qkv = q_width + 2 * kv_width;
+-constexpr int wide_splits = qkv_kt / 8;
++constexpr int wide_splits = qkv_kt / 16;
+ static_assert(qkv_kt % 8 == 0);
+
+@@ -969,30 +969,37 @@
+     const auto* weight = static_cast<const __half*>(target.weight.data) + local_col / 16 * qkv_kt * 256;
+     using Acc = wmma::fragment<wmma::accumulator,16,16,16,float>;
+-    Acc hi[2], lo[2];
++    Acc total[2];
++    for (auto& t : total) wmma::fill_fragment(t, 0.f);
+     #pragma unroll
+-    for (int row = 0; row < 2; ++row) {
+-        wmma::fill_fragment(hi[row], 0.f);
+-        wmma::fill_fragment(lo[row], 0.f);
+-    }
+-    for (int part = 0; part < 8; ++part) {
+-        const int kt = blockIdx.y * 8 + part;
+-        wmma::fragment<wmma::matrix_b,16,16,16,__half,wmma::col_major> b;
+-        wmma::load_matrix_sync(b, weight + kt * 256, 16);
++    for (int chunk=0; chunk<2; ++chunk) {
++        Acc hi[2], lo[2];
+         #pragma unroll
+         for (int row = 0; row < 2; ++row) {
+-            const __half* x = input + (row * qkv_kt + kt) * 512;
+-            wmma::fragment<wmma::matrix_a,16,16,16,__half,wmma::row_major> a;
+-            wmma::load_matrix_sync(a, x, 16);
+-            wmma::mma_sync(hi[row], a, b, hi[row]);
+-            wmma::load_matrix_sync(a, x + 256, 16);
+-            wmma::mma_sync(lo[row], a, b, lo[row]);
++            wmma::fill_fragment(hi[row], 0.f);
++            wmma::fill_fragment(lo[row], 0.f);
++        }
++        for (int part = 0; part < 8; ++part) {
++            const int kt = blockIdx.y * 16 + chunk * 8 + part;
++            wmma::fragment<wmma::matrix_b,16,16,16,__half,wmma::col_major> b;
++            wmma::load_matrix_sync(b, weight + kt * 256, 16);
++            #pragma unroll
++            for (int row = 0; row < 2; ++row) {
++                const __half* x = input + (row * qkv_kt + kt) * 512;
++                wmma::fragment<wmma::matrix_a,16,16,16,__half,wmma::row_major> a;
++                wmma::load_matrix_sync(a, x, 16);
++                wmma::mma_sync(hi[row], a, b, hi[row]);
++                wmma::load_matrix_sync(a, x + 256, 16);
++                wmma::mma_sync(lo[row], a, b, lo[row]);
++            }
+         }
++        #pragma unroll
++        for (int row=0; row<2; ++row)
++            for (int i=0; i<total[row].num_elements; ++i)
++                total[row].x[i] += hi[row].x[i] + lo[row].x[i];
+     }
+     #pragma unroll
+-    for (int row = 0; row < 2; ++row) {
+-        #pragma unroll
+-        for (int i=0; i<hi[row].num_elements; ++i) hi[row].x[i] += lo[row].x[i];
++    for (int row=0; row<2; ++row) {
+         float* out = partial + (blockIdx.y * 2 + row) * 16 * wide_qkv + tile * 256;
+-        wmma::store_matrix_sync(out, hi[row], 16, wmma::mem_row_major);
++        wmma::store_matrix_sync(out, total[row], 16, wmma::mem_row_major);
+     }
+ }

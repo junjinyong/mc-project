@@ -1,0 +1,5 @@
+seed	width	forwards	all_decode_forwards	mean_experts	mean_tiles	live_rows_per_tile	jobs_over16
+42	16	200	1128	12.143	12.143	2.635	0
+42	24	63	1128	13.207	13.219	3.631	24
+73	16	200	1144	12.055	12.055	2.655	0
+73	24	70	1144	13.333	13.343	3.597	22

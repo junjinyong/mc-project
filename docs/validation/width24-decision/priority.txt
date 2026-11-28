@@ -1,0 +1,20 @@
+103993 42
+eligible 7 of 9
+wide_urgent 19 107.265 166.228
+wide_ordinary 197 150.344 191.276
+all_urgent 70 95.407 113.343
+103993 73
+eligible 2 of 9
+wide_urgent 14 113.207 151.358
+wide_ordinary 202 140.211 187.605
+all_urgent 65 99.676 102.976
+103994 42
+eligible 4 of 10
+wide_urgent 20 115.391 162.355
+wide_ordinary 220 143.635 174.361
+all_urgent 70 98.621 110.322
+103994 73
+eligible 4 of 10
+wide_urgent 19 113.847 151.987
+wide_ordinary 221 143.635 181.274
+all_urgent 65 100.781 107.926

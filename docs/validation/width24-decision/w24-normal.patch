@@ -1,0 +1,11 @@
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -505,7 +505,7 @@
+             for (std::size_t i = 0; i < arrivals.size(); ++i)
+                 ready[{-priorities[i], arrivals[i].size()}].push_back({std::move(arrivals[i]), arriving_ids[i]});
+         }
+-        if (!nonblocking && limit == ordinary_cap && ready_count >= backlog_threshold) {
++        if (!nonblocking && limit == ordinary_cap && ready_count >= backlog_threshold && -ready.begin()->first.first <= 2) {
+             limit = backlog_cap;
+             ++enlarged_batches;
+         }

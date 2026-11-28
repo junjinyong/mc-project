@@ -1,0 +1,11 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -1236,7 +1236,7 @@
+                                  const int* packed_rows, int rows, bool residual) {
+     constexpr int hidden = mc26::HIDDEN_SIZE, inner = mc26::EXPERT_INTERMEDIATE_SIZE;
+     constexpr int gate_tiles = 2*inner/16, down_tiles = hidden/16;
+-    const int splits = std::min(16, (512 + capacity*(gate_tiles/4)-1)/(capacity*(gate_tiles/4)));
++    const int splits = rows == 24 ? 4 : std::min(16, (512 + capacity*(gate_tiles/4)-1)/(capacity*(gate_tiles/4)));
+     cuda_ops::DeviceBuffer<__half> packed(std::size_t(capacity)*16*hidden*2),
+                                    middle(std::size_t(capacity)*16*inner*2);
+     cuda_ops::DeviceBuffer<float> partial(std::size_t(capacity)*16*std::max(splits*2*inner,hidden));

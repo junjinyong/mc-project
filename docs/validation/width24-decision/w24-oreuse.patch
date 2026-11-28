@@ -1,0 +1,11 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -1124,7 +1124,7 @@
+         pack_activation_tiles<true><<<input_blocks,256,0,stream>>>(x,input.get(),rows,k);
+         const auto* packed_input = reinterpret_cast<const uint4*>(input.get());
+         const auto* packed_weight = reinterpret_cast<const uint4*>(storage_->lane_packed.get());
+-        if (rows >= 128) {
++        if (rows >= 128 || (rows == 24 && n == mc26::HIDDEN_SIZE && k == mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM)) {
+             prefill_qo_projection<2><<<dim3(nt/8,(mt+1)/2,splits),128,0,stream>>>(
+                 packed_input,packed_weight,partial.get(),mt,nt,kt);
+         } else {
