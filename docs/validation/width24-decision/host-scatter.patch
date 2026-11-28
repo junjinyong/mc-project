@@ -1,0 +1,30 @@
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -246,9 +246,18 @@
+     std::vector<float*> destinations;
+
++    ~LogitTransfer() {
++        if (storage) cudaStreamSynchronize(storage->stream);
++    }
++    void scatter() {
++        for (std::size_t r = 0; r < destinations.size(); ++r)
++            std::copy_n(storage->host + r * mc26::VOCAB_SIZE, mc26::VOCAB_SIZE, destinations[r]);
++    }
++    static void CUDART_CB scatter_on_host(void* context) {
++        static_cast<LogitTransfer*>(context)->scatter();
++    }
+     void finish() {
+         if (destinations.empty()) return;
+         cuda_ops::check(cudaStreamSynchronize(storage->stream), "wait for full logits");
+-        for (std::size_t r = 0; r < destinations.size(); ++r)
+-            std::copy_n(storage->host + r * mc26::VOCAB_SIZE, mc26::VOCAB_SIZE, destinations[r]);
++        if (destinations.size()<16) scatter();
+         destinations.clear();
+     }
+@@ -266,4 +275,6 @@
+             group.size() * mc26::VOCAB_SIZE * sizeof(float), cudaMemcpyDeviceToHost, storage->stream),
+             "copy full logits");
++        if (group.size()>=16)
++            cuda_ops::check(cudaLaunchHostFunc(storage->stream,scatter_on_host,this),"scatter full logits");
+     }
+ };

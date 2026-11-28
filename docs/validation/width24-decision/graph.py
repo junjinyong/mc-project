@@ -2,7 +2,6 @@
 import sqlite3
 import sys
 from pathlib import Path
-from statistics import mean
 
 names = ("input_norm", "qkv_pack", "qkv_product", "qkv_finish", "rope", "attention",
          "o_pack", "o_product", "o_finish", "post_norm", "route", "tiles", "expert_pack",
@@ -11,7 +10,7 @@ markers = ("hidden_norm", "pack_activation", "qkv", "finish_decode", "rotate_and
            "short_attention", "pack_activation", "projection", "finish_projection", "hidden_norm",
            "project_and_route", "make_routed_tiles", "pack_expert_inputs", "native_expert",
            "activate_experts", "native_expert", "combine_down")
-print("width", *names, "graph_gaps", "outside_graph", "graph", "forward", sep="\t")
+print("width", *names, "graph_gaps", "overlap", "outside_graph", "graph", "forward", sep="\t")
 for arg in sys.argv[1:]:
     width, path = arg.split("=", 1)
     db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
@@ -29,4 +28,11 @@ for arg in sys.argv[1:]:
             times.append(sum(b-a for a,b,name in group))
         graph = nodes[-1][1] - nodes[0][0]
         wall = end-start
-        print(width, *(f"{v/1e6:.6f}" for v in (*times, graph-sum(times), wall-graph, graph, wall)), sep="\t")
+        last = nodes[0][0]
+        gaps = 0
+        for a,b,_ in nodes:
+            gaps += max(0,a-last)
+            last = max(last,b)
+        overlap = sum(times) - (graph-gaps)
+        assert gaps>=0 and overlap>=0
+        print(width, *(f"{v/1e6:.6f}" for v in (*times, gaps, overlap, wall-graph, graph, wall)), sep="\t")

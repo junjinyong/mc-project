@@ -1,0 +1,7 @@
+worker	batch	width	next_other_dispatch_ms
+2	7	24	0.412
+7	7	24	1.854
+4	9	24	0.758
+3	8	24	6.878
+0	15	24	4.496
+1	14	24	5.537
