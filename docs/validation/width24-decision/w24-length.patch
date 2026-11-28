@@ -1,0 +1,37 @@
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -485,4 +485,18 @@
+     std::size_t ready_count = 0;
+     std::size_t enlarged_batches = 0;
++    std::size_t full_prompt_rows = 0;
++    std::size_t full_requests = 0;
++
++    bool affordable_prompts() const {
++        if (!full_requests) return false;
++        std::size_t rows = 0, remaining = backlog_cap;
++        for (const auto& entry : ready) {
++            const auto count = std::min(remaining, entry.second.size());
++            rows += count * entry.first.second;
++            remaining -= count;
++            if (!remaining) break;
++        }
++        return rows * full_requests <= full_prompt_rows * backlog_cap;
++    }
+
+     bool take(std::size_t limit, std::vector<std::vector<int>>& inputs, std::vector<std::size_t>& ids,
+@@ -506,5 +520,5 @@
+                 ready[{-priorities[i], arrivals[i].size()}].push_back({std::move(arrivals[i]), arriving_ids[i]});
+         }
+-        if (!nonblocking && limit == ordinary_cap && ready_count >= backlog_threshold && -ready.begin()->first.first <= 2) {
++        if (!nonblocking && limit == ordinary_cap && ready_count >= backlog_threshold && -ready.begin()->first.first <= 2 && affordable_prompts()) {
+             limit = backlog_cap;
+             ++enlarged_batches;
+@@ -517,4 +531,8 @@
+             bucket.pop_front();
+             if (bucket.empty()) ready.erase(first);
++        }
++        if (!nonblocking && ids.size() == ordinary_cap) {
++            for (const auto& prompt : inputs) full_prompt_rows += prompt.size();
++            full_requests += ids.size();
+         }
+         ready_count -= ids.size();

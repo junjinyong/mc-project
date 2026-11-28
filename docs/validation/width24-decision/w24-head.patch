@@ -1,0 +1,52 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -931,4 +931,39 @@
+ }
+
++// A warp streams one vocabulary weight tile for both 16-row activation tiles.
++__global__ void wide_vocabulary(const __half* input, const __half* weight, float* partial,
++                                int nt, int kt) {
++    const int tile = blockIdx.x*4 + threadIdx.x/32;
++    if (tile>=nt) return;
++    using Acc = wmma::fragment<wmma::accumulator,16,16,16,float>;
++    Acc total[2];
++    for (auto& t : total) wmma::fill_fragment(t,0.f);
++    for (int chunk=0; chunk<kt; chunk+=8) {
++        Acc hi[2],lo[2];
++        for (int m=0; m<2; ++m) {
++            wmma::fill_fragment(hi[m],0.f);
++            wmma::fill_fragment(lo[m],0.f);
++        }
++        for (int k=chunk; k<chunk+8; ++k) {
++            wmma::fragment<wmma::matrix_b,16,16,16,__half,wmma::col_major> b;
++            wmma::load_matrix_sync(b, weight+(tile*kt+k)*256,16);
++            #pragma unroll
++            for (int m=0; m<2; ++m) {
++                wmma::fragment<wmma::matrix_a,16,16,16,__half,wmma::row_major> a;
++                const __half* x = input+(m*kt+k)*512;
++                wmma::load_matrix_sync(a,x,16);
++                wmma::mma_sync(hi[m],a,b,hi[m]);
++                wmma::load_matrix_sync(a,x+256,16);
++                wmma::mma_sync(lo[m],a,b,lo[m]);
++            }
++        }
++        for (int m=0; m<2; ++m)
++            for (int i=0; i<total[m].num_elements; ++i)
++                total[m].x[i] += hi[m].x[i]+lo[m].x[i];
++    }
++    for (int m=0; m<2; ++m)
++        wmma::store_matrix_sync(partial+(m*nt+tile)*256,total[m],16,wmma::mem_row_major);
++}
++
+ __global__ void finish_projection(const float* partial, const float* bias, float* output,
+                                   int m, int n, int mt, int splits, float inverse_scale) {
+@@ -1134,5 +1169,8 @@
+     } else {
+         pack_activation_tiles<false><<<input_blocks,256,0,stream>>>(x,input.get(),rows,k);
+-        tensor_core_projection<Projection::dense><<<dim3((nt+3)/4,mt,splits),128,0,stream>>>(
++        if (rows == 24 && n == mc26::VOCAB_SIZE && k == mc26::HIDDEN_SIZE && splits == 1)
++            wide_vocabulary<<<(nt+3)/4,128,0,stream>>>(input.get(),storage_->weight.get(),partial.get(),nt,kt);
++        else
++            tensor_core_projection<Projection::dense><<<dim3((nt+3)/4,mt,splits),128,0,stream>>>(
+             input.get(),storage_->weight.get(),partial.get(),nt,kt,mt,nullptr,nullptr,nullptr);
+     }

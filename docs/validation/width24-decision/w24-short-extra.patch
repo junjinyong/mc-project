@@ -1,0 +1,40 @@
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -490,8 +490,18 @@
+     bool affordable_prompts() const {
+         if (!full_requests) return false;
+-        std::size_t rows = 0, remaining = backlog_cap;
++        std::size_t rows = 0, remaining = ordinary_cap;
++        std::vector<std::pair<std::size_t,std::size_t>> extras;
+         for (const auto& entry : ready) {
+             const auto count = std::min(remaining, entry.second.size());
+             rows += count * entry.first.second;
++            remaining -= count;
++            if (entry.second.size()>count)
++                extras.emplace_back(entry.first.second,entry.second.size()-count);
++        }
++        std::sort(extras.begin(),extras.end());
++        remaining = backlog_cap-ordinary_cap;
++        for (const auto& [length,available] : extras) {
++            const auto count = std::min(remaining,available);
++            rows += count*length;
+             remaining -= count;
+             if (!remaining) break;
+@@ -520,5 +530,7 @@
+                 ready[{-priorities[i], arrivals[i].size()}].push_back({std::move(arrivals[i]), arriving_ids[i]});
+         }
+-        if (!nonblocking && limit == ordinary_cap && ready_count >= backlog_threshold && -ready.begin()->first.first <= 2 && affordable_prompts()) {
++        const bool shorten = !nonblocking && limit == ordinary_cap && ready_count >= backlog_threshold &&
++                             -ready.begin()->first.first <= 2 && affordable_prompts();
++        if (shorten) {
+             limit = backlog_cap;
+             ++enlarged_batches;
+@@ -526,4 +538,8 @@
+         while (!ready.empty() && ids.size() < limit) {
+             auto first = ready.begin();
++            if (shorten && ids.size() >= ordinary_cap)
++                first = std::min_element(ready.begin(),ready.end(),[](const auto& a,const auto& b) {
++                    return a.first.second < b.first.second;
++                });
+             auto& bucket = first->second;
+             ids.push_back(bucket.front().id);
