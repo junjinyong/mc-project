@@ -1,5 +1,7 @@
 # Width 16 versus conditional width 24
 
+**Keep cap 16. Unprofiled Weighted E2E averaged 112.343 ms at 16 and 112.865 ms at conditional 24, a 0.522 ms loss for 24.** The candidate won two of five seeds. It needs another 2.522 ms to meet the predeclared two-ms adoption margin at this control score.
+
 On November 28, 2026 we froze one cap-16 control and one policy that occasionally dispatches 24 requests to a GPU. Both run the same tensor and layer code, including the 24-token kernels that can also execute during cap-16 prefill. Only `src/model.cu` differs. Both use eight RTX 3090s, 1,024 arrived requests, FIFO prefix KV, no warm-up and full evaluator validation. The release source is `b38deb8`. [Previous width-24 experiments](width24-service.md)
 
 ## Frozen comparison
@@ -7,6 +9,21 @@ On November 28, 2026 we froze one cap-16 control and one policy that occasionall
 The predeclared seeds are 42, 73, 1352393831, 1491460648 and 1834304344. Each seed gets a 16→24 pair and a 24→16 pair, with both runs in each pair sequential on the same two exclusive nodes. Adopt 24 only for an unprofiled five-seed mean gain of at least 2 ms, a gain on at least four seeds and a gain in both order averages.
 
 The frozen 24 policy requires at least 64 pending requests, a highest pending priority of 1 or 2, and a mean prompt length across the proposed 24 no larger than the observed running mean for initial full batches of 16. It joins prefill when the total prompt rows fit the existing limit. Decode uses grouped Q/K/V with merged partials and a two-warp gate/up CTA at 24 rows. The frozen executable hashes start with `c99113cc99a4` at 16 and `e9c5397b8e91` at 24.
+
+The table gives the mean of both executions per arm. Each paired delta is 24 minus 16 in ms. Across the two arms the evaluator checked 20,480 requests, with zero mismatches. The grading and weighted latencies agreed in every run. [Frozen evaluator scores, nodes, order, hashes and batch counts](validation/width24-decision/final.tsv)
+
+| Seed | 16 | Conditional 24 | Δ, 16 first | Δ, 24 first | Mean Δ | Wide batches by order |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 42 | 114.502 | 112.755 | −1.957 | −1.536 | −1.747 | 2 / 6 |
+| 73 | 113.151 | 115.127 | +0.293 | +3.658 | +1.976 | 3 / 4 |
+| 1352393831 | 112.343 | 114.124 | +0.114 | +3.449 | +1.781 | 3 / 4 |
+| 1491460648 | 108.883 | 109.773 | +0.663 | +1.117 | +0.890 | 4 / 5 |
+| 1834304344 | 112.833 | 112.543 | +0.461 | −1.043 | −0.291 | 2 / 3 |
+| Mean | **112.343** | **112.865** | **−0.085** | **+1.129** | **+0.522** | **3.6 per run** |
+
+The mean order effect on the paired difference was 1.214 ms, larger than the mean width difference. Frozen 24 would need to reach **110.343 ms** at the measured control score and satisfy the seed and order criteria. The best policy widened only 2–6 batches. Testing 32 or 40 would require evidence of a workload regime with enough sustained queue savings to offset slower per-request service. This study supplies no scoring gain at 24 to justify that expansion.
+
+A separate normal-launcher check on the production source at cap 16 returned 133.721 ms on seed 42, 0/1,024 mismatches, on b5/b6 in job 105495. Job 105489 built it with `make -B -j6`. The launcher executable hash begins `0c75c176cda7`. This single production run used a different binary and allocation from the matched study. Its difference from the five-seed control cannot be attributed to the common 24-token prefill kernels or to node variation independently. The production inference sources and defaults are still those of `b38deb8`.
 
 ## Why a wider batch costs latency
 
@@ -22,7 +39,7 @@ Three marked 32-layer, 544-kernel graphs per build on actual decoder forwards ga
 | O product and reduction | 0.867 | 1.284 | 1.309 |
 | Gaps between kernels | 0.021 | 0.016 | 0.018 |
 
-At 24, 133 of 2,272 pure decode forwards widened in the starting two-seed online survey. They used 13.21–13.33 active experts per layer against 12.06–12.14 at 16. A 16-row expert tile averaged only 3.60–3.63 live rows at 24, and routing spilled beyond 16 rows only 46 times across 4,256 layer executions. With twelve fixed experts and identical routes across kernel variants, gate/up at width 16 versus 24 read 67.74 versus 68.24 MB, yet consumed 91.26 versus 113.76 µs. Sustained DRAM throughput fell from 84.44% to 68.52% and eligible warps per scheduler cycle from 0.41 to 0.30. The fixed-route down kernel took 55.65 versus 56.54 µs. Online, widening can add experts as well. [Online route counts](validation/width24-decision/routes.tsv) · [Nsight Compute counters](validation/width24-decision/counters.tsv)
+At 24, 133 of 2,272 pure decode forwards widened in the starting two-seed online survey. They used 13.21–13.33 active experts per layer against 12.06–12.14 at 16. A 16-row expert tile averaged only 3.60–3.63 live rows at 24, and routing spilled beyond 16 rows only 46 times across 4,256 layer executions. With twelve fixed experts and identical routes across kernel variants, gate/up at width 16 versus 24 read 67.74 versus 68.24 MB, yet consumed 91.26 versus 113.76 µs. Sustained DRAM throughput fell from 84.44% to 68.52% and eligible warps per scheduler cycle from 0.41 to 0.30. A full frozen 24 forward delivered about 2,111 active token rows/s versus 1,689 for the starting 16, using the complete-forward durations above. That 25% full-batch throughput gain coexists with about 1.90 ms more wall time for each dependent step. The fixed-route down kernel took 55.65 versus 56.54 µs. Online, widening can add experts as well. [Online route counts](validation/width24-decision/routes.tsv) · [Nsight Compute counters](validation/width24-decision/counters.tsv)
 
 In the final seed-42 paired worker trace (105476), exactly three batches widened. The 72 affected IDs had 4.37% of all priority weight. Their weighted pure decode was **62.21 → 76.68 ms**, own prefill **26.91 → 35.49 ms**, time to dispatch **65.00 → 72.80 ms**, and E2E **162.35 → 197.67 ms**. The other 952 IDs gained **1.26 ms** E2E, from 111.81 to 110.55. Across everyone, dispatch fell 0.23 ms and pure decode rose 0.99 ms. Burst arrivals averaged 132.45 versus 132.53 ms and background arrivals 80.20 versus 81.01 ms. These same-ID cohorts depend on the candidate's actual admissions. Assignment times incorporate earlier changes in which workers return to the queue. A separate seed-42 trace saw the next dispatch to a different GPU just 0.41–6.88 ms after a wide assignment. A long queue alone provides weak evidence that the next eight requests would otherwise wait for a full decode cycle. [Frozen cohorts](validation/width24-decision/final-trace.tsv) · [Earlier admission trace](validation/width24-decision/length-trace.tsv) · [Dispatch intervals](validation/width24-decision/dispatch-spacing.tsv)
 
@@ -59,5 +76,15 @@ srun -p mc -N1 -n1 -c6 -t 2:00 bash -c 'make -C "$1" -j6 && make -C "$2" -j6' _ 
 sbatch -p mc -N2 --ntasks-per-node=4 --exclusive --gres=gpu:4 -t 2:00 \
   docs/validation/round-four/evaluate.sh 42/repro-final16 42/repro-final24
 ```
+
+Verify the checked-in ledger or rerun the production launch from the login node.
+
+```bash
+python3 -B docs/validation/width24-decision/decision.py \
+  docs/validation/width24-decision/final.tsv w16-matched-cta w24-cta
+./run.sh -v -n 1024 --seed 42 -o /dev/null
+```
+
+Experiment commits are `13547c1` (kernels), `509e0bb` (priority admission), `3430bb6` (prompt cost and host copy) and `51484b9` (frozen source recipes and trace).
 
 [Snapshot builder and candidate patches](validation/width24-decision/snapshot.sh) · [Score exporter](validation/width24-decision/scores.py) · [Five-seed decision checker](validation/width24-decision/decision.py) · [Fixed expert and projection fixture builder](validation/width24-decision/build-fixture.sh)
