@@ -1,0 +1,18 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -861 +861 @@
+-template<bool gate_up, bool masked>
++template<bool gate_up, bool masked, int warps=4>
+@@ -866 +866 @@
+-    const int n = blockIdx.x*4 + threadIdx.x/32, lane=threadIdx.x%32;
++    const int n = blockIdx.x*warps + threadIdx.x/32, lane=threadIdx.x%32;
+@@ -1179,2 +1179,7 @@
+-    native_expert<false,masked><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
+-        reinterpret_cast<const uint4*>(middle.get()),partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
++    if (rows == 16) {
++        native_expert<false,masked,2><<<dim3(down_tiles/2,capacity),64,0,cuda_ops::forward_stream()>>>(
++            reinterpret_cast<const uint4*>(middle.get()),partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
++    } else {
++        native_expert<false,masked><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
++            reinterpret_cast<const uint4*>(middle.get()),partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
++    }
