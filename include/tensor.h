@@ -144,17 +144,15 @@ struct ExpertTile {
 };
 struct PackedWeightView {
     const void* data;
+    const unsigned short* base;
     float inverse_scale;
 };
+using ExpertWeightView = PackedWeightView;
+
 struct ProjectionOutput {
     PackedWeightView weight;
     const float* bias;
     float* output;
-};
-struct ExpertWeightView {
-    const void* data;
-    const unsigned short* base;
-    float inverse_scale;
 };
 
 class PackedExpertMatrix {
