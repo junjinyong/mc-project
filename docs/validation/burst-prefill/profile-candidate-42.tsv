@@ -1,0 +1,36 @@
+worker	batch	requests	burst_ids	pending	prompt_rows	computed_rows	wall_ms	kernel_ms	qo_regs_per_thread	selected
+1	1	1	0	0	18	18	16.772	10.638	84	0
+1	2	5	0	0	90	84	17.055	16.085	84	0
+1	3	1	0	0	19	18	11.831	10.967	84	0
+1	4	1	0	0	9	8	8.453	7.808		0
+1	5	2	0	0	42	31	12.296	11.494	84	0
+1	6	16	16	50	263	227	27.808	26.784	80	1
+1	7	16	14	56	285	244	29.309	28.122	80	1
+1	8	1	0	0	12	10	8.794	8.133		0
+1	9	1	0	0	6	5	7.274	6.68		0
+1	10	1	0	0	31	29	11.629	10.83	84	0
+1	11	1	0	0	26	25	11.745	10.889	84	0
+1	12	16	12	26	251	205	26.063	25.009	80	1
+1	13	3	0	0	40	32	12.631	11.685	84	0
+1	14	16	16	64	275	219	26.513	25.66	80	1
+1	15	16	13	54	240	201	25.639	24.731	80	1
+1	16	6	0	0	113	93	16.337	15.353	84	0
+1	17	1	0	0	24	21	10.985	10.163	84	0
+1	18	2	0	0	26	21	11.373	10.571	84	0
+kernel	total_ms
+prefill_qo_projection	36.2444
+gate_up	29.3991
+down	14.6122
+tensor_core_projection	13.3751
+finish_projection	7.7973
+pack_activation_tiles	5.1714
+hidden_norm	4.6908
+project_and_route	4.5099
+pack_expert_inputs	3.5128
+activate_experts	3.1993
+combine_down	2.9279
+short_attention	2.7245
+rotate_and_append	1.2403
+make_routed_tiles	0.729
+argmax_kernel	0.1153
+gather_kernel	0.0574

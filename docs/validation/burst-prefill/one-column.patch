@@ -1,0 +1,59 @@
+diff --git a/src/tensor.cu b/src/tensor.cu
+index cdf111a..b307fe0 100644
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -711,20 +711,18 @@ __device__ void mma_16x8(float* accum, const uint4& a, unsigned b0, unsigned b1)
+ }
+
+-// Each warp reuses its activations across two adjacent output tiles. For large
+-// prefills, also reuse each weight fragment across two adjacent token tiles.
+-template<int row_tiles>
++template<int row_tiles, int column_tiles = 2>
+ __global__ void prefill_qo_projection(const uint4* input, const uint4* weight, float* partial,
+                                      int mt, int nt, int kt) {
+     const int first_m = blockIdx.y * row_tiles;
+-    const int tile_n = blockIdx.x*8 + (threadIdx.x/32)*2;
++    const int tile_n = (blockIdx.x*4 + threadIdx.x/32)*column_tiles;
+     const int lane = threadIdx.x % 32;
+     const int first = blockIdx.z * kt / gridDim.z, end = (blockIdx.z+1) * kt / gridDim.z;
+-    float total[row_tiles][2][8]{};
++    float total[row_tiles][column_tiles][8]{};
+     for (int chunk = first; chunk < end; chunk += 8) {
+-        float high[row_tiles][2][8]{}, low[row_tiles][2][8]{};
++        float high[row_tiles][column_tiles][8]{}, low[row_tiles][column_tiles][8]{};
+         for (int k = chunk; k < min(chunk+8,end); ++k) {
+-            uint4 weights[2];
++            uint4 weights[column_tiles];
+             #pragma unroll
+-            for (int n = 0; n < 2; ++n)
++            for (int n = 0; n < column_tiles; ++n)
+                 weights[n] = weight[((tile_n+n)*kt + k)*32 + lane];
+             #pragma unroll
+@@ -735,5 +733,5 @@ __global__ void prefill_qo_projection(const uint4* input, const uint4* weight, f
+                 const uint4 a = fragments[0], residual = fragments[32];
+                 #pragma unroll
+-                for (int n = 0; n < 2; ++n) {
++                for (int n = 0; n < column_tiles; ++n) {
+                     const uint4 b = weights[n];
+                     mma_16x8(high[m][n], a, b.x, b.y);
+@@ -747,5 +745,5 @@ __global__ void prefill_qo_projection(const uint4* input, const uint4* weight, f
+         for (int m = 0; m < row_tiles; ++m) {
+             #pragma unroll
+-            for (int n = 0; n < 2; ++n) {
++            for (int n = 0; n < column_tiles; ++n) {
+                 #pragma unroll
+                 for (int i = 0; i < 8; ++i) total[m][n][i] += high[m][n][i] + low[m][n][i];
+@@ -758,5 +756,5 @@ __global__ void prefill_qo_projection(const uint4* input, const uint4* weight, f
+         if (tile_m >= mt) return;
+         #pragma unroll
+-        for (int n = 0; n < 2; ++n) {
++        for (int n = 0; n < column_tiles; ++n) {
+             float* tile = partial + ((blockIdx.z*mt + tile_m)*nt + tile_n+n)*256;
+             float* out = tile + (lane/4)*16 + (lane%4)*2;
+@@ -1066,5 +1064,5 @@ bool PackedMatrix::project(const float* x, const float* bias, float* y, std::siz
+         const auto* packed_weight = reinterpret_cast<const uint4*>(storage_->lane_packed.get());
+         if (rows >= 128) {
+-            prefill_qo_projection<2><<<dim3(nt/8,(mt+1)/2,splits),128,0,stream>>>(
++            prefill_qo_projection<2,1><<<dim3(nt/4,(mt+1)/2,splits),128,0,stream>>>(
+                 packed_input,packed_weight,partial.get(),mt,nt,kt);
+         } else {

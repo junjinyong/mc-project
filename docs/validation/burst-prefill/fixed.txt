@@ -1,0 +1,16 @@
+base q_proj 241 189.389 us error 2.01811e-07
+base q_proj 273 196.198 us error 2.01811e-07
+base o_proj 241 187.699 us error 1.080837e-07
+base o_proj 273 197.171 us error 1.255638e-07
+candidate q_proj 241 166.451 us error 2.01811e-07
+candidate q_proj 273 189.798 us error 2.01811e-07
+candidate o_proj 241 170.189 us error 1.080837e-07
+candidate o_proj 273 188.365 us error 1.255638e-07
+candidate q_proj 241 166.502 us error 2.01811e-07
+candidate q_proj 273 190.054 us error 2.01811e-07
+candidate o_proj 241 170.342 us error 1.080837e-07
+candidate o_proj 273 188.314 us error 1.255638e-07
+base q_proj 241 189.184 us error 2.01811e-07
+base q_proj 273 196.198 us error 2.01811e-07
+base o_proj 241 187.955 us error 1.080837e-07
+base o_proj 273 197.274 us error 1.255638e-07

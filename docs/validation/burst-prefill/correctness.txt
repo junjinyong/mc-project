@@ -1,0 +1,17 @@
+PASS linear: cases=3 elements=47104 max_abs=0
+PASS attention: cases=3 elements=94208 max_abs=7.15255737e-07
+PASS packed_decoder: cases=3 elements=49152 max_abs=1.78813934e-07
+hash q_proj 127 c856e62ea1c8511a
+hash q_proj 128 e3bcd10cff4f5c76
+hash q_proj 129 af4aad518949ae48
+hash q_proj 227 74c6b72cacf9187d
+hash q_proj 251 570ccb3b33e6daf2
+hash q_proj 281 5a929b019d29ea82
+hash q_proj 287 f8ebf516f23dc387
+hash o_proj 127 1c3f70095da81ac2
+hash o_proj 128 30b35aed34cea936
+hash o_proj 129 ced9e988a314ee24
+hash o_proj 227 e77dcfcd446c69e6
+hash o_proj 251 ad4491c82eb172b0
+hash o_proj 281 3c25b02d59133336
+hash o_proj 287 7fd1cf5568166ecb
