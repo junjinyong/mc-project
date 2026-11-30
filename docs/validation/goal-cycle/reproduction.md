@@ -62,7 +62,7 @@ srun "${one[@]}" bash "$v/check-kernels.sh" linear norm attention moe cached_dec
 sbatch "${one[@]}" "$v/goal-cycle/build.sh" goal-densenorm norm packed_decoder cached_decoder
 ```
 
-Several fixture runners link unchanged release objects from `obj/validation/burst-prefill/base-host/obj`. For a fresh checkout, use `snapshot obj/validation/burst-prefill/base-host`, run `python3 docs/validation/seed42-phases/prepare.py obj/validation/burst-prefill/base-host`, then `srun "${one[@]}" make -C obj/validation/burst-prefill/base-host -j6`. The graph re-entry fixture additionally reads a plain `b38deb8` source export at `obj/validation/goal-kv/base-src`.
+Several fixture runners link unchanged release objects from `obj/validation/burst-prefill/base-host/obj`. For a fresh checkout, use `snapshot obj/validation/burst-prefill/base-host`, run `python3 docs/validation/seed42-phases/prepare.py obj/validation/burst-prefill/base-host`, then `srun "${one[@]}" make -C obj/validation/burst-prefill/base-host -j6`.
 
 | Check | Slurm runner under `docs/validation/` |
 | --- | --- |
@@ -70,7 +70,7 @@ Several fixture runners link unchanged release objects from `obj/validation/burs
 | Expert reconstruction and fixed routes | `goal-gpu/check11.sh` |
 | Norm timing and numerical comparison | `goal-cycle/norm-check.sh` after building dense and dense+norm |
 | KV cache and forced EOS checks | `goal-kv/check.sh goal-kvslab` or `goal-kv/check.sh goal-logitpool` |
-| Repeated invocation and graph contents | `goal-kv/graph-reentry.sh` after building dense+norm+graphs |
+| Repeated invocation and graph contents | `goal-kv/graph-reentry.sh` after building both dense+norm and dense+norm+graphs |
 | Large-prefill Q/O checks | `goal-kv/check-prefill.sh` |
 | Split MPI protocol with actual peers | `sbatch -p mc -N1 -n2 -c3 --gres=gpu:2 -t 2:00 docs/validation/goal-queue/mpi-check.sh` |
 

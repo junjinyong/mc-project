@@ -11,7 +11,10 @@ p.add_argument("candidate")
 p.add_argument("--balanced", action="store_true", help="Require five seeds, both orders, stable binaries and zero mismatches")
 p.add_argument("--first-per-order", action="store_true",
                help="Use the earliest complete adjacent pair for each seed and order")
+p.add_argument("--metric", choices=("weighted", "grading"), default="weighted",
+               help="Use raw priority-weighted latency or the evaluator's mismatch-penalized value")
 args = p.parse_args()
+metric = args.metric + "_ms"
 runs = defaultdict(list)
 with open(args.ledger) as f:
     for r in csv.DictReader(f, delimiter="\t"):
@@ -27,7 +30,7 @@ for (job, seed), group in sorted(runs.items(), key=lambda entry: int(entry[0][0]
         candidates = [s for s in group if s["build"] == args.candidate and abs(int(r["order"])-int(s["order"])) == 1]
         for s in candidates:
             assert s["nodes"] == r["nodes"] and s["requests"] == r["requests"] == "1024"
-            a, b = float(r["grading_ms"]), float(s["grading_ms"])
+            a, b = float(r[metric]), float(s[metric])
             order = "AB" if int(r["order"]) < int(s["order"]) else "BA"
             if args.first_per_order and order in seed_orders[seed]:
                 continue
@@ -46,9 +49,14 @@ if args.balanced:
 if seeds:
     means = [(k, mean(a for a,b in v), mean(b for a,b in v)) for k,v in seeds.items()]
     a, b = mean(v[1] for v in means), mean(v[2] for v in means)
+    if args.balanced:
+        for repeat in range(2):
+            control_ms = mean(pairs[repeat][0] for pairs in seeds.values())
+            candidate_ms = mean(pairs[repeat][1] for pairs in seeds.values())
+            print(f"five_seed_pass={repeat + 1} control={control_ms:.4f} candidate={candidate_ms:.4f}")
     for seed, x, y in means:
         print(f"seed={seed} control={x:.3f} candidate={y:.3f} delta={y-x:+.3f}")
     deltas = sorted(y-x for _,x,y in means)
     omit = f"{mean(deltas[1:]):+.3f}" if len(deltas)>1 else "n/a"
-    print(f"seeds={len(seeds)} pairs={count} mismatches_both={bad} control={a:.3f} candidate={b:.3f} "
+    print(f"metric={metric} seeds={len(seeds)} pairs={count} mismatches_both={bad} control={a:.3f} candidate={b:.3f} "
           f"delta={b-a:+.3f} omit_best={omit} order=" + ",".join(f"{k}/{mean(v):+.3f}" for k,v in orders.items()))

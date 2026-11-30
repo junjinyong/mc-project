@@ -1,0 +1,16 @@
+case 1 requests 3 graph launches 6
+case 2 requests 16 graph launches 1
+case 3 requests 5 graph launches 1
+case 1 requests 3 graph launches 6
+case 2 requests 16 graph launches 1
+constructor recorded 16 graphs, 8704 kernel nodes, 0 replays
+case 1 requests 3 graph launches 7
+case 2 requests 16 graph launches 7
+case 3 requests 5 graph launches 2
+case 1 requests 3 graph launches 7
+case 2 requests 16 graph launches 7
+Token lengths and all token IDs agree for 43 requests
+FP32 logits compared 11030016 different step byte strings 0 numerically different values 0
+max absolute error 0.0 max step-normalized MAE 0.0 max step Huber 0.0 steps outside course tolerance 0
+densenorm full-logit SHA256 3c996e3578ff79368a9ef79603bdc6669d2f6d223ec582ed9a9c089a093d373e
+graph full-logit SHA256 3c996e3578ff79368a9ef79603bdc6669d2f6d223ec582ed9a9c089a093d373e

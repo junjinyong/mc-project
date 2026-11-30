@@ -208,40 +208,28 @@ __global__ void layer_norm_kernel(const float* x, const float* weight, const flo
         y[blockIdx.x*h + j] = (row[j] - mean) * inv * weight[j] + bias[j];
 }
 
-// One block owns a hidden row. Keep its 16 elements per thread in registers
-// through both reductions and combine the residual update when available.
+// One lane loads four adjacent channels; the block reduces the complete row.
 template<bool add_residual>
 __global__ void hidden_norm(const float* input, const float* update, float* residual,
                             const float* weight, const float* bias, float* output) {
-    constexpr int width = mc26::HIDDEN_SIZE, items = width/threads;
-    static_assert(width % threads == 0);
+    constexpr int width = mc26::HIDDEN_SIZE;
+    const int col = threadIdx.x;
+    const int pos = blockIdx.x*(width/4) + col;
     __shared__ float sums[32], squares[32];
-    const int base = blockIdx.x*width + threadIdx.x;
-    float values[items], sum = 0.0f;
-    #pragma unroll
-    for (int i=0;i<items;++i) {
-        const int pos = base + i*threads;
-        float value = input[pos];
-        if constexpr (add_residual) {
-            value += update[pos];
-            residual[pos] = value;
-        }
-        values[i] = value;
-        sum += value;
+    float4 v = reinterpret_cast<const float4*>(input)[pos];
+    if constexpr (add_residual) {
+        const float4 u = reinterpret_cast<const float4*>(update)[pos];
+        v.x += u.x; v.y += u.y; v.z += u.z; v.w += u.w;
+        reinterpret_cast<float4*>(residual)[pos] = v;
     }
-    const float mean = block_sum(sum,sums)/float(width);
-    float variance = 0.0f;
-    #pragma unroll
-    for (int i=0;i<items;++i) {
-        values[i] -= mean;
-        variance += values[i]*values[i];
-    }
-    const float inv = 1.0f/sqrtf(block_sum(variance,squares)/float(width) + mc26::NORM_EPS);
-    #pragma unroll
-    for (int i=0;i<items;++i) {
-        const int col = threadIdx.x+i*threads;
-        output[blockIdx.x*width+col] = values[i]*inv*weight[col]+bias[col];
-    }
+    const float mean = block_sum((v.x+v.y)+(v.z+v.w),sums)/float(width);
+    v.x -= mean; v.y -= mean; v.z -= mean; v.w -= mean;
+    const float variance = block_sum((v.x*v.x+v.y*v.y)+(v.z*v.z+v.w*v.w),squares)/float(width);
+    const float inv = 1.0f/sqrtf(variance + mc26::NORM_EPS);
+    const float4 scale = reinterpret_cast<const float4*>(weight)[col];
+    const float4 shift = reinterpret_cast<const float4*>(bias)[col];
+    reinterpret_cast<float4*>(output)[pos] = make_float4(v.x*inv*scale.x+shift.x, v.y*inv*scale.y+shift.y,
+                                                         v.z*inv*scale.z+shift.z, v.w*inv*scale.w+shift.w);
 }
 
 __global__ void rope_kernel(float* q, float* k, std::size_t pairs, std::size_t q_heads,
@@ -420,14 +408,14 @@ void project_device(const float* input, TensorInput weight, const float* bias,
 void norm_device(const float* input, TensorInput weight, TensorInput bias,
                  float* output, std::size_t rows) {
     if (weight.host.size() == mc26::HIDDEN_SIZE)
-        hidden_norm<false><<<rows,threads,0,cuda_ops::forward_stream()>>>(input,nullptr,nullptr,weight.device_data,bias.device_data,output);
+        hidden_norm<false><<<rows,mc26::HIDDEN_SIZE/4,0,cuda_ops::forward_stream()>>>(input,nullptr,nullptr,weight.device_data,bias.device_data,output);
     else
         layer_norm_kernel<<<rows,threads,0,cuda_ops::forward_stream()>>>(input,weight.device_data,bias.device_data,
                                             weight.host.size(),mc26::NORM_EPS,output);
 }
 void residual_norm_device(float* hidden, const float* update, TensorInput weight, TensorInput bias,
                           float* normalized, std::size_t rows) {
-    hidden_norm<true><<<rows,threads,0,cuda_ops::forward_stream()>>>(hidden,update,hidden,weight.device_data,bias.device_data,normalized);
+    hidden_norm<true><<<rows,mc26::HIDDEN_SIZE/4,0,cuda_ops::forward_stream()>>>(hidden,update,hidden,weight.device_data,bias.device_data,normalized);
 }
 void add_device(float* residual, const float* update, std::size_t count) {
     pointwise_kernel<Pointwise::add><<<(count+threads-1)/threads,threads,0,cuda_ops::forward_stream()>>>(
