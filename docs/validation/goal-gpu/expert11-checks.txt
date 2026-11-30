@@ -1,0 +1,27 @@
+41f0ace5bf0270f0d3f399053e067c01b25b58d41d5704015a31bc065eeff03b  /home/n8/mc43/mc-project/obj/validation/round-four/goal-expert11/main
+PASS moe: cases=3 elements=94208 max_abs=8.64267349e-07
+PASS cached_decoder: cases=2 elements=65536 max_abs=1.78813934e-07
+PASS packed_decoder: cases=3 elements=49152 max_abs=1.78813934e-07
+base layer=0 rows 2 experts 4 grouped projections 67.226 us
+cand layer=0 rows 2 experts 4 grouped projections 80.538 us
+cand layer=0 rows 2 experts 4 grouped projections 80.538 us
+base layer=0 rows 2 experts 4 grouped projections 67.635 us
+1758c3d8ad87ce3c13589c501332157d3089efdda193602571a8816172b87166  /home/n8/mc43/mc-project/obj/validation/goal-gpu/111221/cand.bin
+base layer=0 rows 16 experts 12 grouped projections 163.533 us
+cand layer=0 rows 16 experts 12 grouped projections 202.181 us
+cand layer=0 rows 16 experts 12 grouped projections 201.626 us
+base layer=0 rows 16 experts 12 grouped projections 163.072 us
+84f3ba976eb11af1fe027072c0b2d860f2397560e0aa9c8187d1c90392bfe95c  /home/n8/mc43/mc-project/obj/validation/goal-gpu/111221/cand.bin
+base layer=15 rows 2 experts 4 grouped projections 65.782 us
+cand layer=15 rows 2 experts 4 grouped projections 81.501 us
+cand layer=15 rows 2 experts 4 grouped projections 81.760 us
+base layer=15 rows 2 experts 4 grouped projections 65.587 us
+c5f105c3e2f1345e9747b4d7baeca085739393e57c88f2098bef77761af59b88  /home/n8/mc43/mc-project/obj/validation/goal-gpu/111221/cand.bin
+base layer=15 rows 16 experts 12 grouped projections 162.458 us
+cand layer=15 rows 16 experts 12 grouped projections 213.811 us
+cand layer=15 rows 16 experts 12 grouped projections 213.811 us
+base layer=15 rows 16 experts 12 grouped projections 161.997 us
+a1465dbc767d5471dc3a6c5b421d2d3843cd20088d5bf666eb140667a3eebd01  /home/n8/mc43/mc-project/obj/validation/goal-gpu/111221/cand.bin
+w1 tiles=3670016 compact=3623963 weights=939524096 mismatches=0
+w3 tiles=3670016 compact=3626520 weights=939524096 mismatches=0
+w2 tiles=3670016 compact=3625279 weights=939524096 mismatches=0

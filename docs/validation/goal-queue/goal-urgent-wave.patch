@@ -1,0 +1,61 @@
+diff --git a/src/model.cu b/src/model.cu
+index 7ab80f8..68f3c7a 100644
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -479,7 +479,7 @@ struct PhiTinyMoEModel::ReadyQueue {
+     std::mutex mutex;
+
+     bool take(std::size_t limit, std::vector<std::vector<int>>& inputs, std::vector<std::size_t>& ids,
+-              bool nonblocking = false) {
++              bool nonblocking = false, int minimum_priority = 0, bool* urgent_wave = nullptr) {
+         inputs.clear();
+         ids.clear();
+         std::unique_lock<std::mutex> lock(mutex, std::defer_lock);
+@@ -497,7 +497,19 @@ struct PhiTinyMoEModel::ReadyQueue {
+             for (std::size_t i = 0; i < arrivals.size(); ++i)
+                 ready[{-priorities[i], arrivals[i].size()}].push_back({std::move(arrivals[i]), arriving_ids[i]});
+         }
+-        while (!ready.empty() && ids.size() < limit) {
++        constexpr int urgent_priority = 5;
++        if (urgent_wave) {
++            std::size_t waiting = 0;
++            if (!ready.empty() && -ready.begin()->first.first >= urgent_priority) {
++                for (const auto& entry : ready) {
++                    waiting += entry.second.size();
++                    if (waiting >= 8) break;
++                }
++            }
++            *urgent_wave = waiting >= 8;
++            if (*urgent_wave) minimum_priority = urgent_priority;
++        }
++        while (!ready.empty() && ids.size() < limit && -ready.begin()->first.first >= minimum_priority) {
+             auto first = ready.begin();
+             auto& bucket = first->second;
+             ids.push_back(bucket.front().id);
+@@ -514,14 +526,15 @@ void PhiTinyMoEModel::serve_queue(ReadyQueue& queue, int worker, std::size_t ste
+     LogitTransfer transfer;
+     std::vector<std::vector<int>> inputs;
+     std::vector<std::size_t> ids;
+-    while (queue.take(limit, inputs, ids)) {
++    bool urgent_wave = false;
++    while (queue.take(limit, inputs, ids, false, 0, &urgent_wave)) {
+         const bool may_refill = can_refill(inputs.size(), limit, steps);
+         if (worker == 0) {
+             Refill refill;
+             if (may_refill) refill = [&](std::size_t free) {
+                 std::vector<std::vector<int>> incoming;
+                 std::vector<std::size_t> late_ids;
+-                if (free && queue.take(free, incoming, late_ids, true))
++                if (free && queue.take(free, incoming, late_ids, true, urgent_wave ? 5 : 0))
+                     ids.insert(ids.end(), late_ids.begin(), late_ids.end());
+                 return incoming;
+             };
+@@ -538,7 +551,7 @@ void PhiTinyMoEModel::serve_queue(ReadyQueue& queue, int worker, std::size_t ste
+                 if (!credit) return;
+                 std::vector<std::vector<int>> incoming;
+                 std::vector<std::size_t> late_ids;
+-                queue.take(credit, incoming, late_ids, true);
++                queue.take(credit, incoming, late_ids, true, urgent_wave ? 5 : 0);
+                 send_prompts(worker, incoming, refill_tag);
+                 receive_results(worker, late_ids, steps, late_tokens_tag, late_logits_tag);
+             });

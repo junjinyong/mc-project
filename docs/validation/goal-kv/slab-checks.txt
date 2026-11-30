@@ -1,0 +1,7 @@
+b62b1d965b0f4323dde873d817605e20e043a7bb895785facc387cec04c5041c  /home/n8/mc43/mc-project/obj/validation/round-four/goal-kvslab/main
+PASS cached_decoder: cases=2 elements=65536 max_abs=1.78813934e-07
+PASS cached_window: cases=1 elements=4196352 max_abs=1.52587891e-05
+PASS packed_decoder: cases=3 elements=49152 max_abs=1.78813934e-07
+fifo max normalized logit error 1.4652011e-05
+fifo max normalized logit error 1.4652011e-05
+lru max normalized logit error 1.1698157e-05

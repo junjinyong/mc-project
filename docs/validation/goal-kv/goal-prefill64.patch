@@ -1,0 +1,97 @@
+diff --git a/src/tensor.cu b/src/tensor.cu
+index cdf111a..06c66da 100644
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -770,6 +770,83 @@ __global__ void prefill_qo_projection(const uint4* input, const uint4* weight, f
+     }
+ }
+
++// Each stage holds four K tiles for a 64-row by 64-column CTA.
++struct PrefillStage {
++    uint4 a[4][4][2][32];
++    uint4 b[4][4][32];
++};
++
++__device__ __forceinline__ void copy_prefill_fragment(uint4* dest, const uint4* source) {
++    const unsigned shared = static_cast<unsigned>(__cvta_generic_to_shared(dest));
++    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(shared), "l"(source) : "memory");
++}
++
++__device__ __forceinline__ void stage_prefill(PrefillStage& stage, const uint4* input, const uint4* weight,
++                                               int mt, int kt, int first_k) {
++    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
++    const int tile = warp / 2, part = warp % 2;
++    const uint4* a = input + (min(int(blockIdx.y)*4 + tile, mt-1)*kt + first_k)*64 + part*32 + lane;
++    const uint4* b = weight + ((int(blockIdx.x)*4 + tile)*kt + first_k)*32 + lane;
++    #pragma unroll
++    for (int k = 0; k < 4; ++k) copy_prefill_fragment(&stage.a[tile][k][part][lane], a+k*64);
++    #pragma unroll
++    for (int k = part; k < 4; k += 2) copy_prefill_fragment(&stage.b[tile][k][lane], b+k*32);
++    asm volatile("cp.async.commit_group;" ::: "memory");
++}
++
++__global__ void cooperative_prefill_qo(const uint4* input, const uint4* weight, float* partial,
++                                       int mt, int nt, int kt) {
++    __shared__ PrefillStage stages[2];
++    const int warp = threadIdx.x/32, lane = threadIdx.x%32;
++    const int m = warp/2, n = (warp%2)*2;
++    const int first = blockIdx.z*kt/gridDim.z, end = (blockIdx.z+1)*kt/gridDim.z;
++    float total[2][8]{};
++    stage_prefill(stages[0],input,weight,mt,kt,first);
++    asm volatile("cp.async.wait_group 0;" ::: "memory");
++    __syncthreads();
++    for (int chunk = first; chunk < end; chunk += 8) {
++        float high[2][8]{}, low[2][8]{};
++        #pragma unroll
++        for (int half = 0; half < 2; ++half) {
++            const int next = chunk+4*half+4;
++            if (next < end) stage_prefill(stages[half^1],input,weight,mt,kt,next);
++            #pragma unroll
++            for (int k = 0; k < 4; ++k) {
++                const auto a = stages[half].a[m][k][0][lane];
++                const auto residual = stages[half].a[m][k][1][lane];
++                #pragma unroll
++                for (int j = 0; j < 2; ++j) {
++                    const auto b = stages[half].b[n+j][k][lane];
++                    mma_16x8(high[j],a,b.x,b.y);
++                    mma_16x8(high[j]+4,a,b.z,b.w);
++                    mma_16x8(low[j],residual,b.x,b.y);
++                    mma_16x8(low[j]+4,residual,b.z,b.w);
++                }
++            }
++            asm volatile("cp.async.wait_group 0;" ::: "memory");
++            __syncthreads();
++        }
++        #pragma unroll
++        for (int j = 0; j < 2; ++j) {
++            #pragma unroll
++            for (int i = 0; i < 8; ++i) total[j][i] += high[j][i] + low[j][i];
++        }
++    }
++    const int tile_m = blockIdx.y*4 + m;
++    if (tile_m >= mt) return;
++    #pragma unroll
++    for (int j = 0; j < 2; ++j) {
++        const int tile_n = blockIdx.x*4 + n+j;
++        float* tile = partial + ((blockIdx.z*mt+tile_m)*nt+tile_n)*256 + (lane/4)*16+(lane%4)*2;
++        #pragma unroll
++        for (int h = 0; h < 2; ++h) {
++            const float* v = total[j]+4*h;
++            *reinterpret_cast<float2*>(tile+h*8) = make_float2(v[0],v[1]);
++            *reinterpret_cast<float2*>(tile+h*8+128) = make_float2(v[2],v[3]);
++        }
++    }
++}
++
+ __device__ __forceinline__ void project_tile(const __half* input, const __half* weight,
+                                              float* partial, int first, int end) {
+     using Acc = wmma::fragment<wmma::accumulator,16,16,16,float>;
+@@ -1065,7 +1142,7 @@ bool PackedMatrix::project(const float* x, const float* bias, float* y, std::siz
+         const auto* packed_input = reinterpret_cast<const uint4*>(input.get());
+         const auto* packed_weight = reinterpret_cast<const uint4*>(storage_->lane_packed.get());
+         if (rows >= 128) {
+-            prefill_qo_projection<2><<<dim3(nt/8,(mt+1)/2,splits),128,0,stream>>>(
++            cooperative_prefill_qo<<<dim3(nt/4,(mt+3)/4,splits),256,0,stream>>>(
+                 packed_input,packed_weight,partial.get(),mt,nt,kt);
+         } else {
+             prefill_qo_projection<1><<<dim3(nt/8,mt,splits),128,0,stream>>>(

@@ -1,0 +1,7 @@
+projection	kernel	duration_us	dram_read_B	dram_write_B	l2_read_B	l2_write_B	dram_pct	eligible_warps
+qkv	decode_qkv_product	31.648	19281920	4093824	26304608	4199520	81.13	0.30
+qkv	finish_decode_qkv	5.344	1656192	712832	4435136	199616	49.01	0.14
+o	packed_decode_projection	21.696	12717696	2695040	18317504	2104000	78.13	0.25
+o	finish_projection	3.392	20864	1152	2383744	269280	0.71	0.46
+head	packed_decode_projection	282.592	199096960	5666816	231038720	4137760	79.53	0.27
+head	finish_projection	8.416	3165824	425088	6049856	2062208	47.08	0.94

@@ -1,0 +1,102 @@
+diff --git a/src/layer.cu b/src/layer.cu
+index 8182c26..8976152 100644
+--- a/src/layer.cu
++++ b/src/layer.cu
+@@ -183,22 +183,36 @@ void gpu_attention(const Tensor& q, const float* keys, const float* values,
+ }
+
+ struct KVCache::Storage {
+-    explicit Storage(std::size_t capacity)
+-        : kv(2 * capacity * kv_width) {}
++    Storage(std::size_t capacity, std::size_t layers) : kv(elements(capacity, layers)) {}
++    static std::size_t elements(std::size_t capacity, std::size_t layers) {
++        if (!capacity || capacity > mc26::MAX_POSITION_EMBEDDINGS || layers > mc26::NUM_LAYERS)
++            throw std::invalid_argument("KV cache capacity");
++        return 2 * capacity * kv_width * layers;
++    }
+     cuda_ops::DeviceBuffer<float> kv;
+ };
+
+-KVCache::KVCache(std::size_t capacity) : capacity_(capacity) {
+-    if (!capacity || capacity > mc26::MAX_POSITION_EMBEDDINGS)
+-        throw std::invalid_argument("KV cache capacity");
+-    storage_ = std::make_unique<Storage>(capacity);
++KVCache::KVCache(std::shared_ptr<Storage> storage, std::size_t capacity, std::size_t offset)
++    : storage_(std::move(storage)), capacity_(capacity), offset_(offset) {}
++
++KVCache::KVCache(std::size_t capacity)
++    : KVCache(std::make_shared<Storage>(capacity, 1), capacity, 0) {}
++
++std::vector<KVCache> KVCache::for_layers(std::size_t capacity, std::size_t layers) {
++    auto storage = std::make_shared<Storage>(capacity, layers);
++    std::vector<KVCache> caches;
++    caches.reserve(layers);
++    for (std::size_t l = 0; l < layers; ++l)
++        caches.push_back(KVCache(storage, capacity, l * 2 * capacity * kv_width));
++    return caches;
+ }
+ KVCache::~KVCache() = default;
+ KVCache::KVCache(KVCache&&) noexcept = default;
+
+ CacheRow KVCache::append_device(std::size_t rows) {
+     if (rows > capacity_ - length_) throw std::invalid_argument("KV cache capacity exceeded");
+-    CacheRow first{storage_->kv.get(), storage_->kv.get() + capacity_ * kv_width, unsigned(length_)};
++    float* keys = storage_->kv.get() + offset_;
++    CacheRow first{keys, keys + capacity_ * kv_width, unsigned(length_)};
+     length_ += rows;
+     return first;
+ }
+@@ -208,7 +222,7 @@ void KVCache::attend(const Tensor& q, const Tensor& k, const Tensor& v, Tensor&
+     const auto rows = q.size(0);
+     if (rows > capacity_ - length_) throw std::invalid_argument("KV cache capacity exceeded");
+     if (!rows) return;
+-    float* keys = storage_->kv.get();
++    float* keys = storage_->kv.get() + offset_;
+     float* values = keys + capacity_ * kv_width;
+     cuda_ops::check(cudaMemcpy(keys + length_ * kv_width, k.data(), k.size() * sizeof(float),
+                                cudaMemcpyHostToDevice), "append cached keys");
+diff --git a/src/model.cu b/src/model.cu
+index 7ab80f8..2925636 100644
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -120,14 +120,11 @@ std::vector<KVCache> make_request_caches(std::size_t prompt_length, std::size_t
+                                          std::size_t layer_count) {
+     if (!prompt_length || prompt_length > mc26::MAX_POSITION_EMBEDDINGS)
+         throw std::invalid_argument("invalid prompt length");
+-    std::vector<KVCache> caches;
+-    if (!cuda_ops::available()) return caches;
++    if (!cuda_ops::available()) return {};
+
+     // The prompt produces the first token. Only subsequent steps append a KV row.
+     const auto additional = std::min(max_new_tokens - 1, mc26::MAX_POSITION_EMBEDDINGS - prompt_length);
+-    caches.reserve(layer_count);
+-    for (std::size_t i = 0; i < layer_count; ++i) caches.emplace_back(prompt_length + additional);
+-    return caches;
++    return KVCache::for_layers(prompt_length + additional, layer_count);
+ }
+ }
+
+diff --git a/include/layer.h b/include/layer.h
+index 874bad7..3d22baf 100644
+--- a/include/layer.h
++++ b/include/layer.h
+@@ -57,6 +57,7 @@ struct CacheRow {
+ class KVCache {
+ public:
+     explicit KVCache(std::size_t capacity);
++    static std::vector<KVCache> for_layers(std::size_t capacity, std::size_t layers);
+     ~KVCache();
+     KVCache(KVCache&&) noexcept;
+     std::size_t size() const { return length_; }
+@@ -64,8 +65,9 @@ public:
+     void attend(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out);
+ private:
+     struct Storage;
+-    std::unique_ptr<Storage> storage_;
+-    std::size_t capacity_, length_ = 0;
++    KVCache(std::shared_ptr<Storage> storage, std::size_t capacity, std::size_t offset);
++    std::shared_ptr<Storage> storage_;
++    std::size_t capacity_, offset_, length_ = 0;
+ };
+
+ // Consecutive token rows belonging to one request in a packed forward pass.

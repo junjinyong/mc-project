@@ -1,0 +1,50 @@
+diff --git a/src/model.cu b/src/model.cu
+index 7ab80f8..64e3b12 100644
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -239,6 +239,20 @@ struct PhiTinyMoEModel::LogitTransfer {
+     };
+     std::unique_ptr<Storage> storage;
+     std::vector<float*> destinations;
++    std::vector<Tensor> reusable_outputs;
++
++    Tensor acquire_output(std::size_t steps) {
++        if (reusable_outputs.empty()) return Tensor({1, steps, mc26::VOCAB_SIZE});
++        Tensor result = std::move(reusable_outputs.back());
++        reusable_outputs.pop_back();
++        return result;
++    }
++
++    static void clear_unused_rows(Tensor& logits, std::size_t generated) {
++        const auto written = generated * mc26::VOCAB_SIZE;
++        if (written < logits.size()) std::fill(logits.data() + written, logits.data() + logits.size(), 0.0f);
++    }
++
+
+     void finish() {
+         if (destinations.empty()) return;
+@@ -451,6 +465,7 @@ void PhiTinyMoEModel::serve_remote(std::size_t steps) const {
+             return credit ? receive_prompts(refill_tag) : std::vector<std::vector<int>>{};
+         };
+         decode_batch(std::move(inputs), steps, history, transfer, [&](std::size_t slot, Tensor&& output, std::vector<int>&& tokens) {
++            LogitTransfer::clear_unused_rows(output, tokens.size());
+             const bool late = slot >= initial;
+             tokens.insert(tokens.begin(), static_cast<int>(late ? slot-initial : slot));
+             outputs.push_back({std::move(output), std::move(tokens)});
+@@ -463,6 +478,7 @@ void PhiTinyMoEModel::serve_remote(std::size_t steps) const {
+                       late ? late_logits_tag : logits_tag, MPI_COMM_WORLD, &pending[next+1]);
+         }, refill);
+         MPI_Waitall(static_cast<int>(pending.size()), pending.data(), MPI_STATUSES_IGNORE);
++        for (auto& result : outputs) transfer.reusable_outputs.push_back(std::move(result.logits));
+     }
+ }
+
+@@ -584,7 +600,7 @@ void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::si
+             packed_rows += input.size();
+             auto caches = make_request_caches(input.size(), steps, layers_.size());
+             wave.push_back({next_slot++, std::move(input), std::move(caches),
+-                            Tensor({1, steps, mc26::VOCAB_SIZE}), {}, {}});
++                            transfer.acquire_output(steps), {}, {}});
+         }
+         if (initial || packed_rows <= mc26::MAX_POSITION_EMBEDDINGS)
+             history.prepare(wave, initial ? prefill_limit : wave.size(), steps);

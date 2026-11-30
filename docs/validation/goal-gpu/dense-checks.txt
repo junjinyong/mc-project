@@ -1,0 +1,41 @@
+17b23da29888b037499eeebf418380d6f876b1657aa46035ff1d800dc515f608  /home/n8/mc43/mc-project/obj/validation/round-four/goal-dense12/main
+PASS linear: cases=3 elements=47104 max_abs=0
+PASS attention: cases=3 elements=94208 max_abs=7.15255737e-07
+PASS cached_decoder: cases=2 elements=65536 max_abs=1.78813934e-07
+PASS packed_decoder: cases=3 elements=49152 max_abs=1.78813934e-07
+q_proj tiles 1048576 compact 1032855 weights 268435456
+k_proj tiles 262144 compact 257972 weights 67108864
+v_proj tiles 262144 compact 259262 weights 67108864
+o_proj tiles 1048576 compact 1037560 weights 268435456
+lm_head tiles 513024 compact 507981 weights 131334144
+bit mismatches 0
+base rows=1
+qkv rows 45.568 us
+cand rows=1
+qkv rows 36.604 us
+ee18cca8a40ca2118637992ff240f3beb706d9855c8c45bc0be2c017ad9178de  /home/n8/mc43/mc-project/obj/validation/goal-gpu/111156/cand.bin
+base rows=1
+o rows 30.304 us
+cand rows=1
+o rows 26.048 us
+d757d47a76a6812672b6dd547f781159690a55bafe23c7b6a83a3c00b97841f3  /home/n8/mc43/mc-project/obj/validation/goal-gpu/111156/cand.bin
+base rows=1
+head rows 320.864 us
+cand rows=1
+head rows 283.360 us
+b968e8d8bc732cbb1fbdf1df377d365632aa808a355f7c4ddf2bc829e65b05cc  /home/n8/mc43/mc-project/obj/validation/goal-gpu/111156/cand.bin
+base rows=16
+qkv rows 46.752 us
+cand rows=16
+qkv rows 38.269 us
+c0232321b5008629c23fdbabe8d4d4c319a2bbcdd857727fa553bf9c6e13546a  /home/n8/mc43/mc-project/obj/validation/goal-gpu/111156/cand.bin
+base rows=16
+o rows 31.321 us
+cand rows=16
+o rows 27.166 us
+36ea883ee903f8ca2b7a163851baa58e3367c6ee0f0d8afb17ed7f51895e7169  /home/n8/mc43/mc-project/obj/validation/goal-gpu/111156/cand.bin
+base rows=16
+head rows 331.389 us
+cand rows=16
+head rows 295.552 us
+42a028c894a3ea0ba275f898ec3d82c4d9054db7e78b9d089df40ed5a7ce62a2  /home/n8/mc43/mc-project/obj/validation/goal-gpu/111156/cand.bin

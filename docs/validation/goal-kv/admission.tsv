@@ -1,0 +1,5 @@
+batch	width	kv_allocations	allocation_api_ms	inter_request_cpu_ms	mean_intra_request_gap_us
+7	16	512	0.54052	0.86352	0.739
+12	16	512	0.672	2.31157	0.676
+14	16	512	0.6381	2.43884	0.782
+15	16	512	0.6309	0.95821	0.753

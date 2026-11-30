@@ -1,0 +1,26 @@
+diff --git a/include/tensor.h b/include/tensor.h
+index 55e1cee..9980853 100644
+--- a/include/tensor.h
++++ b/include/tensor.h
+@@ -144,18 +144,16 @@ struct ExpertTile {
+ };
+ struct PackedWeightView {
+     const void* data;
++    const unsigned short* base;
+     float inverse_scale;
+ };
++using ExpertWeightView = PackedWeightView;
++
+ struct ProjectionOutput {
+     PackedWeightView weight;
+     const float* bias;
+     float* output;
+ };
+-struct ExpertWeightView {
+-    const void* data;
+-    const unsigned short* base;
+-    float inverse_scale;
+-};
+
+ class PackedExpertMatrix {
+ public:

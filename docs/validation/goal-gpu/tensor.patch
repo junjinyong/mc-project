@@ -1,0 +1,114 @@
+diff --git a/src/tensor.cu b/src/tensor.cu
+index cdf111a..65512f7 100644
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -896,6 +896,42 @@ __global__ void native_expert(const uint4* input, float* partial, int nt, int kt
+     }
+ }
+
++// One 16-row activation tile and one 16-column output tile per warp. Keep
++// the 8-fragment accumulation groups used by the WMMA projection.
++__device__ void packed_decode_tile(const uint4* input, PackedWeightView weight,
++                                   int tile, int kt, int first, int end, float* partial) {
++    const int lane = threadIdx.x % 32;
++    float total[8]{};
++    for (int chunk = first; chunk < end; chunk += 8) {
++        float high[8]{}, low[8]{};
++        for (int k = chunk; k < min(chunk+8,end); ++k) {
++            const uint4 b = expert_fragment(weight,tile*kt+k,lane);
++            const uint4 a = input[k*64+lane], residual = input[k*64+lane+32];
++            mma_16x8(high,a,b.x,b.y);
++            mma_16x8(high+4,a,b.z,b.w);
++            mma_16x8(low,residual,b.x,b.y);
++            mma_16x8(low+4,residual,b.z,b.w);
++        }
++        #pragma unroll
++        for (int i = 0; i < 8; ++i) total[i] += high[i]+low[i];
++    }
++    float* out = partial+(lane/4)*16+(lane%4)*2;
++    #pragma unroll
++    for (int half = 0; half < 2; ++half) {
++        const float* v = total + half*4;
++        *reinterpret_cast<float2*>(out+half*8) = make_float2(v[0],v[1]);
++        *reinterpret_cast<float2*>(out+half*8+128) = make_float2(v[2],v[3]);
++    }
++}
++
++__global__ void packed_decode_projection(const uint4* input, PackedWeightView weight, float* partial,
++                                         int nt, int kt) {
++    const int n = blockIdx.x*4 + threadIdx.x/32;
++    if (n >= nt) return;
++    packed_decode_tile(input,weight,n,kt,blockIdx.z*kt/gridDim.z,(blockIdx.z+1)*kt/gridDim.z,
++                       partial + (blockIdx.z*nt+n)*256);
++}
++
+ enum class Projection { dense, expert_gate_up, expert_down };
+
+ template<Projection mode>
+@@ -962,10 +998,10 @@ __global__ void decode_qkv_product(const __half* input, float* partial, Projecti
+     const int local = query ? block : block - q_blocks - (value ? kv_blocks : 0);
+     const int split = local / (width/64);
+     const int tile = 4*(local % (width/64)) + threadIdx.x/32;
+-    const auto* weight = static_cast<const __half*>(query ? q.weight.data : value ? v.weight.data : k.weight.data);
++    const auto weight = query ? q.weight : value ? v.weight : k.weight;
+     if (!query) partial += q_partials + (value ? kv_partials : 0);
+-    project_tile(input, weight + tile*qkv_kt*256, partial + split*16*width + tile*256,
+-                 split*qkv_kt/splits, (split+1)*qkv_kt/splits);
++    packed_decode_tile(reinterpret_cast<const uint4*>(input),weight,tile,qkv_kt,
++                       split*qkv_kt/splits,(split+1)*qkv_kt/splits,partial+split*16*width+tile*256);
+ }
+
+ __global__ void finish_decode_qkv(const float* partial, int rows, ProjectionOutput q,
+@@ -985,9 +1021,10 @@ __global__ void finish_decode_qkv(const float* partial, int rows, ProjectionOutp
+ }
+
+ struct PackedMatrix::Storage {
+-    Storage(std::size_t count, bool prefill_qo) : weight(count), lane_packed(prefill_qo ? count : 0) {}
++    Storage(std::size_t count, bool prefill_qo) : weight(count), lane_packed(prefill_qo ? count : 0), compact(count), base(count/256) {}
+     cuda_ops::DeviceBuffer<__half> weight;
+-    cuda_ops::DeviceBuffer<__half> lane_packed;
++    cuda_ops::DeviceBuffer<__half> lane_packed, compact;
++    cuda_ops::DeviceBuffer<unsigned short> base;
+     int n = 0, k = 0;
+     float inverse_scale = 1.0f;
+ };
+@@ -1038,6 +1075,8 @@ PackedMatrix::PackedMatrix(TensorInput matrix) {
+     storage->n = n; storage->k = k; storage->inverse_scale = 1.0f / scale;
+     const auto blocks = (matrix.host.size()+255)/256;
+     pack_matrix_tiles<false><<<blocks,256>>>(matrix.device_data, storage->weight.get(), n, k, scale);
++    pack_matrix_tiles<true><<<blocks,256>>>(matrix.device_data,storage->compact.get(),n,k,scale);
++    encode_expert_tiles<<<blocks,32>>>(reinterpret_cast<unsigned*>(storage->compact.get()),storage->base.get());
+     if (prefill_qo)
+         pack_matrix_tiles<true><<<blocks,256>>>(matrix.device_data, storage->lane_packed.get(), n, k, scale);
+     cuda_ops::check(cudaGetLastError(), "pack tensor core weights");
+@@ -1060,7 +1099,11 @@ bool PackedMatrix::project(const float* x, const float* bias, float* y, std::siz
+     cuda_ops::DeviceBuffer<float> partial(std::size_t(splits)*mt*nt*256);
+     const auto stream = cuda_ops::forward_stream();
+     const int input_blocks = (mt*16*k+255)/256;
+-    if (prefill_qo) {
++    if (rows <= 16) {
++        pack_activation_tiles<true><<<input_blocks,256,0,stream>>>(x,input.get(),rows,k);
++        packed_decode_projection<<<dim3((nt+3)/4,1,splits),128,0,stream>>>(
++            reinterpret_cast<const uint4*>(input.get()),view(),partial.get(),nt,kt);
++    } else if (prefill_qo) {
+         pack_activation_tiles<true><<<input_blocks,256,0,stream>>>(x,input.get(),rows,k);
+         const auto* packed_input = reinterpret_cast<const uint4*>(input.get());
+         const auto* packed_weight = reinterpret_cast<const uint4*>(storage_->lane_packed.get());
+@@ -1087,7 +1130,7 @@ void tensor_ops::project_decode_qkv(const float* x, int rows, ProjectionOutput q
+     const auto stream = cuda_ops::forward_stream();
+     cuda_ops::DeviceBuffer<__half> input(qkv_kt*512);
+     cuda_ops::DeviceBuffer<float> partial(q_partials + 2*kv_partials);
+-    pack_activation_tiles<false><<<16*mc26::HIDDEN_SIZE/256,256,0,stream>>>(x,input.get(),rows,mc26::HIDDEN_SIZE);
++    pack_activation_tiles<true><<<16*mc26::HIDDEN_SIZE/256,256,0,stream>>>(x,input.get(),rows,mc26::HIDDEN_SIZE);
+     decode_qkv_product<<<q_blocks+2*kv_blocks,128,0,stream>>>(input.get(),partial.get(),q,k,v);
+     const int elements = rows*(q_width + 2*kv_width);
+     finish_decode_qkv<<<(elements+255)/256,256,0,stream>>>(partial.get(),rows,q,k,v);
+@@ -1095,7 +1138,7 @@ void tensor_ops::project_decode_qkv(const float* x, int rows, ProjectionOutput q
+ }
+
+ PackedWeightView PackedMatrix::view() const {
+-    return {storage_->weight.get(), storage_->inverse_scale};
++    return {storage_->compact.get(), storage_->base.get(), storage_->inverse_scale};
+ }
+
+ namespace {

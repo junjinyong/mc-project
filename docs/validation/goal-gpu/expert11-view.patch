@@ -1,0 +1,12 @@
+diff --git a/include/tensor.h b/include/tensor.h
+index 55e1cee..6bbe847 100644
+--- a/include/tensor.h
++++ b/include/tensor.h
+@@ -155,6 +155,7 @@ struct ExpertWeightView {
+     const void* data;
+     const unsigned short* base;
+     float inverse_scale;
++    const void* fixups = nullptr;
+ };
+
+ class PackedExpertMatrix {

@@ -1,0 +1,138 @@
+diff --git a/src/model.cu b/src/model.cu
+index 7ab80f8..b4d8435 100644
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -19,6 +19,12 @@
+ namespace {
+ enum MessageTag { prompt_tag, tokens_tag, logits_tag, credit_tag, refill_tag, late_tokens_tag, late_logits_tag };
+ constexpr std::size_t refill_step = 2;
++constexpr int prefix_slot_tag = 32, suffix_slot_tag = 64;
++
++bool stream_results(std::size_t rows, std::size_t limit, std::size_t steps) {
++    return rows == limit && rows <= 32 && steps >= 3;
++}
++
+
+ // Both ranks must agree whether this batch will send exactly one credit, even on early EOS.
+ bool can_refill(std::size_t initial, std::size_t limit, std::size_t steps) {
+@@ -116,6 +122,31 @@ void receive_results(int worker, const std::vector<std::size_t>& ids, std::size_
+     }
+ }
+
++// Prefixes may be sent in slot order even when an earlier EOS changes completion order.
++void receive_split_results(int worker, const std::vector<std::size_t>& ids, std::size_t steps) {
++    const auto prefix = (steps / 2) * mc26::VOCAB_SIZE;
++    std::vector<Tensor> outputs;
++    outputs.reserve(ids.size());
++    std::vector<std::array<MPI_Request, 2>> pending(ids.size());
++    for (std::size_t slot = 0; slot < ids.size(); ++slot) {
++        auto& output = outputs.emplace_back(std::vector<std::size_t>{1, steps, mc26::VOCAB_SIZE});
++        MPI_Irecv(output.data(), static_cast<int>(prefix), MPI_FLOAT, worker, prefix_slot_tag + slot,
++                  MPI_COMM_WORLD, &pending[slot][0]);
++        MPI_Irecv(output.data() + prefix, static_cast<int>(output.size() - prefix), MPI_FLOAT, worker,
++                  suffix_slot_tag + slot, MPI_COMM_WORLD, &pending[slot][1]);
++    }
++    std::vector<int> header(steps + 1);
++    for (std::size_t i = 0; i < ids.size(); ++i) {
++        MPI_Status status;
++        MPI_Recv(header.data(), static_cast<int>(header.size()), MPI_INT, worker, tokens_tag, MPI_COMM_WORLD, &status);
++        int length;
++        MPI_Get_count(&status, MPI_INT, &length);
++        const auto slot = static_cast<std::size_t>(header[0]);
++        MPI_Waitall(2, pending.at(slot).data(), MPI_STATUSES_IGNORE);
++        submit_result(ids.at(slot), std::move(outputs[slot]), {header.begin() + 1, header.begin() + length});
++    }
++}
++
+ std::vector<KVCache> make_request_caches(std::size_t prompt_length, std::size_t max_new_tokens,
+                                          std::size_t layer_count) {
+     if (!prompt_length || prompt_length > mc26::MAX_POSITION_EMBEDDINGS)
+@@ -443,7 +474,19 @@ void PhiTinyMoEModel::serve_remote(std::size_t steps) const {
+         struct Output { Tensor logits; std::vector<int> header; };
+         std::deque<Output> outputs;
+         std::vector<MPI_Request> pending;
+-        pending.reserve(2*initial);
++        const bool split = stream_results(initial, limit, steps);
++        const auto prefix = split ? (steps / 2) * mc26::VOCAB_SIZE : 0;
++        pending.reserve((split ? 3 : 2) * initial);
++        std::array<bool, 32> posted{};
++        PrefixSend send_prefix;
++        if (split) send_prefix = [&](std::size_t slot, const Tensor& logits) {
++            if (posted[slot]) return;
++            // Tensor owns the same host allocation after the completion callback moves it.
++            pending.emplace_back();
++            MPI_Isend(logits.data(), static_cast<int>(prefix), MPI_FLOAT, 0, prefix_slot_tag + slot,
++                      MPI_COMM_WORLD, &pending.back());
++            posted[slot] = true;
++        };
+         Refill refill;
+         if (can_refill(initial, limit, steps)) refill = [](std::size_t free) {
+             const int credit = static_cast<int>(std::min<std::size_t>(free, std::numeric_limits<int>::max()));
+@@ -455,13 +498,15 @@ void PhiTinyMoEModel::serve_remote(std::size_t steps) const {
+             tokens.insert(tokens.begin(), static_cast<int>(late ? slot-initial : slot));
+             outputs.push_back({std::move(output), std::move(tokens)});
+             const auto& result = outputs.back();
++            if (split) send_prefix(slot, result.logits);  // EOS can arrive before the midpoint.
+             const auto next = pending.size();
+             pending.resize(next+2);
+             MPI_Isend(result.header.data(), static_cast<int>(result.header.size()), MPI_INT, 0,
+                       late ? late_tokens_tag : tokens_tag, MPI_COMM_WORLD, &pending[next]);
+-            MPI_Isend(result.logits.data(), static_cast<int>(result.logits.size()), MPI_FLOAT, 0,
+-                      late ? late_logits_tag : logits_tag, MPI_COMM_WORLD, &pending[next+1]);
+-        }, refill);
++            const int output_tag = split ? suffix_slot_tag + slot : late ? late_logits_tag : logits_tag;
++            MPI_Isend(result.logits.data() + prefix, static_cast<int>(result.logits.size() - prefix),
++                      MPI_FLOAT, 0, output_tag, MPI_COMM_WORLD, &pending[next+1]);
++        }, refill, send_prefix);
+         MPI_Waitall(static_cast<int>(pending.size()), pending.data(), MPI_STATUSES_IGNORE);
+     }
+ }
+@@ -542,7 +587,8 @@ void PhiTinyMoEModel::serve_queue(ReadyQueue& queue, int worker, std::size_t ste
+                 send_prompts(worker, incoming, refill_tag);
+                 receive_results(worker, late_ids, steps, late_tokens_tag, late_logits_tag);
+             });
+-            receive_results(worker, ids, steps);
++            if (stream_results(ids.size(), limit, steps)) receive_split_results(worker, ids, steps);
++            else receive_results(worker, ids, steps);
+             if (extra.valid()) extra.get();
+         }
+     }
+@@ -569,7 +615,7 @@ void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
+
+ void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
+                                    PrefixHistory& history, LogitTransfer& transfer,
+-                                   const Completion& complete, const Refill& refill) const {
++                                   const Completion& complete, const Refill& refill, const PrefixSend& send_prefix) const {
+     const auto prefill_limit = batch_limit("MC_PREFILL_BATCH", 1);
+     // Both waves own their requests until completion. Active pointers survive late admission.
+     std::array<std::vector<Request>, 2> waves;
+@@ -607,6 +653,8 @@ void PhiTinyMoEModel::decode_batch(std::vector<std::vector<int>> inputs, std::si
+             forward_batch(group, sampled, transfer);
+             for (std::size_t r = 0; r < group.size(); ++r) {
+                 auto& req = *group[r];
++                // The following forward has already drained all earlier logits into this tensor.
++                if (send_prefix && req.generated.size() == steps / 2) send_prefix(req.slot, req.logits);
+                 const int next = sampled[r];
+                 req.generated.push_back(next);
+                 if (next == mc26::EOS_TOKEN_ID || req.generated.size() == steps) {
+diff --git a/include/model.h b/include/model.h
+index f9b8cc2..eff1ca0 100644
+--- a/include/model.h
++++ b/include/model.h
+@@ -18,6 +18,7 @@ private:
+     struct LogitTransfer;
+     struct PrefixHistory;
+     using Refill = std::function<std::vector<std::vector<int>>(std::size_t)>;
++    using PrefixSend = std::function<void(std::size_t, const Tensor&)>;
+     using Completion = std::function<void(std::size_t, Tensor&&, std::vector<int>&&)>;
+     void serve_queue(ReadyQueue& queue, int worker, std::size_t steps, std::size_t batch_limit) const;
+     void serve_remote(std::size_t steps) const;
+@@ -25,7 +26,7 @@ private:
+                        LogitTransfer& transfer) const;
+     void decode_batch(std::vector<std::vector<int>> inputs, std::size_t steps,
+                       PrefixHistory& history, LogitTransfer& transfer, const Completion& complete,
+-                      const Refill& refill = {}) const;
++                      const Refill& refill = {}, const PrefixSend& send_prefix = {}) const;
+
+     ModelWeight embeddings_;
+     ModelWeight final_norm_weight_, final_norm_bias_;

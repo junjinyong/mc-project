@@ -1,0 +1,13 @@
+diff --git a/src/model.cu b/src/model.cu
+index 7ab80f8..0b589f7 100644
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -18,7 +18,7 @@
+
+ namespace {
+ enum MessageTag { prompt_tag, tokens_tag, logits_tag, credit_tag, refill_tag, late_tokens_tag, late_logits_tag };
+-constexpr std::size_t refill_step = 2;
++constexpr std::size_t refill_step = 1;
+
+ // Both ranks must agree whether this batch will send exactly one credit, even on early EOS.
+ bool can_refill(std::size_t initial, std::size_t limit, std::size_t steps) {

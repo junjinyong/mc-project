@@ -1,0 +1,8 @@
+cf2f4ef7b85200e2322691a151f2732695e03f308ff1533f30400b86d6ced49b  /home/n8/mc43/mc-project/obj/validation/round-four/goal-logitpool/main
+PASS cached_decoder: cases=2 elements=65536 max_abs=1.78813934e-07
+PASS cached_window: cases=1 elements=4196352 max_abs=1.52587891e-05
+PASS packed_decoder: cases=3 elements=49152 max_abs=1.78813934e-07
+PASS pooled output and early EOS padding for lengths 1 through 8
+fifo max normalized logit error 1.4652011e-05
+fifo max normalized logit error 1.4652011e-05
+lru max normalized logit error 1.1698157e-05

@@ -1,0 +1,121 @@
+diff --git a/src/tensor.cu b/src/tensor.cu
+index cdf111a..41add06 100644
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -838,10 +838,10 @@ __device__ __forceinline__ unsigned expand_expert_pair(unsigned code, unsigned b
+     return ((code&0x80008000u) | ((code>>1)&0x3ff83ff8u)) + base;
+ }
+
+-__device__ __forceinline__ uint4 expert_fragment(const ExpertWeightView& view, int tile, int lane) {
++__device__ __forceinline__ uint4 expert12_fragment(const ExpertWeightView& view, int tile, int lane, unsigned base) {
+     const unsigned* data = static_cast<const unsigned*>(view.data) + tile*128;
+     const uint2 xy = reinterpret_cast<const uint2*>(data)[lane];
+-    const unsigned z = data[64+lane], base = view.base[tile];
++    const unsigned z = data[64+lane];
+     if (base==0xffff) return make_uint4(xy.x,xy.y,z,data[96+lane]);
+     constexpr unsigned mask = 0x000f000fu;
+     const unsigned w = ((xy.x&mask)<<4) | ((xy.y&mask)<<8) | ((z&mask)<<12);
+@@ -850,6 +850,75 @@ __device__ __forceinline__ uint4 expert_fragment(const ExpertWeightView& view, i
+                       expand_expert_pair(z,pair_base),expand_expert_pair(w,pair_base));
+ }
+
++// Tile base stores the lower endpoint of the upper eight-exponent window.
++constexpr unsigned narrow_tag = 0x8000;
++__global__ void narrow_expert_tiles(unsigned* words, unsigned short* bases, uint2* fixups) {
++    const int tile = blockIdx.x;
++    const int lane = threadIdx.x;
++    const unsigned original_base = bases[tile];
++    if (original_base == 0xffff) return;
++    const ExpertWeightView view{words,bases,1.f,nullptr};
++    const auto raw = expert12_fragment(view,tile,lane,original_base);
++    const unsigned pairs[4] = {raw.x,raw.y,raw.z,raw.w};
++    int largest = 0;
++    #pragma unroll
++    for (int i=0; i<4; ++i)
++        largest = max(largest,int(max(pairs[i]&0x7fff,(pairs[i]>>16)&0x7fff)));
++    for (int step=16; step; step/=2) largest = max(largest,__shfl_xor_sync(0xffffffff,largest,step));
++    const unsigned base = max(0,largest-0x1ff8);
++    unsigned correction = 0, code[4]{};
++    #pragma unroll
++    for (int i=0; i<4; ++i) {
++        #pragma unroll
++        for (int j=0; j<2; ++j) {
++            unsigned value = (pairs[i]>>(16*j))&0xffff;
++            const unsigned magnitude = value&0x7fff;
++            correction |= unsigned(magnitude<base) << (2*i+j);
++            const unsigned bits = ((value&0x8000)>>5) | (((magnitude-base)&0x1ff8)>>3);
++            code[i] |= bits << (16*j);
++        }
++    }
++    const unsigned lanes = __ballot_sync(0xffffffff,correction!=0);
++    if (__popc(lanes)>4) return;
++    const int position = __popc(lanes & ((1u<<lane)-1));
++    const unsigned mask_bytes = __reduce_or_sync(0xffffffff,correction << ((position&3)*8));
++    unsigned* data = words+tile*128;
++    __syncwarp();
++    reinterpret_cast<uint2*>(data)[lane] = make_uint2(
++        (code[0]<<5)|(code[2]&0x001f001f),(code[1]<<5)|(code[3]&0x001f001f));
++    const unsigned tail = ((code[2]>>5)&63) | (((code[2]>>21)&63)<<6)
++                        | (((code[3]>>5)&63)<<12) | (((code[3]>>21)&63)<<18);
++    auto* plane = reinterpret_cast<unsigned char*>(data+64);
++    plane[lane]=tail; plane[32+lane]=tail>>8; plane[64+lane]=tail>>16;
++    if (lane==0) {
++        fixups[tile]=make_uint2(lanes,mask_bytes);
++        bases[tile]=narrow_tag|base;
++    }
++}
++
++__device__ __forceinline__ unsigned expand_narrow_pair(unsigned code, unsigned base, unsigned correction) {
++    const unsigned decrement = ((correction&1)<<13)|((correction&2)<<28);
++    return ((code&0x04000400)<<5) | (((code&0x03ff03ff)<<3)+base-decrement);
++}
++
++__device__ __forceinline__ uint4 expert_fragment(const ExpertWeightView& view, int tile, int lane) {
++    const unsigned header = view.base[tile];
++    if (header==0xffff || (header&narrow_tag)==0) return expert12_fragment(view,tile,lane,header);
++    const unsigned* data = static_cast<const unsigned*>(view.data)+tile*128;
++    const auto xy = reinterpret_cast<const uint2*>(data)[lane];
++    const auto* plane = reinterpret_cast<const unsigned char*>(data+64);
++    const unsigned tail = plane[lane] | (unsigned(plane[32+lane])<<8) | (unsigned(plane[64+lane])<<16);
++    const unsigned lo = (xy.x&0x001f001f)|((tail&63)<<5)|((tail&0xfc0)<<15);
++    const unsigned hi = (xy.y&0x001f001f)|(((tail>>12)&63)<<5)|(((tail>>12)&0xfc0)<<15);
++    const auto fix = static_cast<const uint2*>(view.fixups)[tile];
++    const int position = __popc(fix.x & ((1u<<lane)-1));
++    const unsigned correction = ((fix.x>>lane)&1) ? (fix.y >> (8*(position&3))) : 0;
++    const unsigned base = (header&0x7fff)*0x10001u;
++    return make_uint4(expand_narrow_pair((xy.x>>5)&0x07ff07ff,base,correction),
++                      expand_narrow_pair((xy.y>>5)&0x07ff07ff,base,correction>>2),
++                      expand_narrow_pair(lo,base,correction>>4),expand_narrow_pair(hi,base,correction>>6));
++}
++
+ // In the native A fragment, x/z belong to this lane's low row and y/w
+ // belong to the row eight places above it. All lanes still execute MMA.
+ __device__ __forceinline__ uint4 read_live_fragment(const uint4* x, int low_row, int live) {
+@@ -1003,9 +1072,10 @@ float weight_scale(TensorInput matrix) {
+ }
+
+ struct PackedExpertMatrix::Storage {
+-    explicit Storage(size_t count) : weight(count), base(count/256) {}
++    explicit Storage(size_t count) : weight(count), base(count/256), fixups(count/256) {}
+     cuda_ops::DeviceBuffer<__half> weight;
+     cuda_ops::DeviceBuffer<unsigned short> base;
++    cuda_ops::DeviceBuffer<uint2> fixups;
+     float inverse_scale;
+ };
+
+@@ -1019,12 +1089,14 @@ PackedExpertMatrix::PackedExpertMatrix(TensorInput matrix) {
+     storage->inverse_scale = 1.f/scale;
+     pack_matrix_tiles<true><<<count/256,256>>>(matrix.device_data,storage->weight.get(),n,k,scale);
+     encode_expert_tiles<<<count/256,32>>>(reinterpret_cast<unsigned*>(storage->weight.get()),storage->base.get());
++    narrow_expert_tiles<<<count/256,32>>>(reinterpret_cast<unsigned*>(storage->weight.get()),
++                                          storage->base.get(),storage->fixups.get());
+     cuda_ops::check(cudaGetLastError(),"pack exact expert weights");
+     storage_=std::move(storage);
+ }
+
+ ExpertWeightView PackedExpertMatrix::view() const {
+-    return {storage_->weight.get(),storage_->base.get(),storage_->inverse_scale};
++    return {storage_->weight.get(),storage_->base.get(),storage_->inverse_scale,storage_->fixups.get()};
+ }
+
+ PackedMatrix::PackedMatrix(TensorInput matrix) {

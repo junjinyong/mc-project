@@ -1,0 +1,13 @@
+seed	mode	trace	rows_saved	weighted_wave_computed_rows	weighted_ready_ms	ids_changed	max_pending
+42	exact	1-42-base-host	2770	186.247	13.117	0	150
+42	base	1-42-base-host	2770	186.247	13.117	0	150
+42	affinity	1-42-base-host	2872	184.393	13.117	87	150
+42	exact	4-42-base-host	2774	180.218	15.012	0	149
+42	base	4-42-base-host	2774	180.218	15.012	0	149
+42	affinity	4-42-base-host	2871	178.666	15.012	101	149
+73	exact	2-73-base-host	2762	190.506	15.201	0	153
+73	base	2-73-base-host	2762	190.506	15.201	0	153
+73	affinity	2-73-base-host	2889	188.55	15.201	99	153
+73	exact	3-73-base-host	2861	188.662	14.771	0	137
+73	base	3-73-base-host	2861	188.662	14.771	0	137
+73	affinity	3-73-base-host	2996	186.647	14.771	125	137

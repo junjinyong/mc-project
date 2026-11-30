@@ -1,0 +1,117 @@
+diff --git a/include/model.h b/include/model.h
+index f9b8cc2..e9ad121 100644
+--- a/include/model.h
++++ b/include/model.h
+@@ -27,8 +27,10 @@ private:
+                       PrefixHistory& history, LogitTransfer& transfer, const Completion& complete,
+                       const Refill& refill = {}) const;
+
++    struct GraphStorage;
+     ModelWeight embeddings_;
+     ModelWeight final_norm_weight_, final_norm_bias_;
+     Linear lm_head_;
+     std::vector<PhiDecoderLayer> layers_;
++    std::shared_ptr<GraphStorage> graphs_;
+ };
+diff --git a/src/model.cu b/src/model.cu
+index 7ab80f8..e895b06 100644
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -131,18 +131,6 @@ std::vector<KVCache> make_request_caches(std::size_t prompt_length, std::size_t
+ }
+ }
+
+-PhiTinyMoEModel::PhiTinyMoEModel(const std::string& model_file) {
+-    bind_local_gpu();
+-    const ModelLoader loader(model_file);
+-
+-    embeddings_ = loader.load_weight("model.embed_tokens.weight");
+-    final_norm_weight_ = loader.load_weight("model.norm.weight");
+-    final_norm_bias_ = loader.load_weight("model.norm.bias");
+-    lm_head_ = Linear(loader, "lm_head.weight", "lm_head.bias");
+-    layers_.reserve(mc26::NUM_LAYERS);
+-    for (std::size_t i = 0; i < mc26::NUM_LAYERS; ++i) layers_.emplace_back(loader, i);
+-}
+-
+ namespace {
+ // The graph contains decoder kernels only. A timed forward supplies fresh
+ // hidden states and KV metadata, including the current cache positions.
+@@ -162,15 +150,14 @@ class DecodeGraphs {
+     std::size_t limit_;
+ public:
+     static thread_local DecodeGraphs* current;
+-    explicit DecodeGraphs(std::size_t limit) : limit_(limit) { current = this; }
++    explicit DecodeGraphs(std::size_t limit) : limit_(limit) {}
+     ~DecodeGraphs() {
+-        current = nullptr;
+         for (auto plan : plans_) if (plan) cudaGraphExecDestroy(plan);
+     }
+
+     bool prepare(std::size_t rows, std::size_t layer_count) {
+         if (!rows || rows > max_rows || layer_count != mc26::NUM_LAYERS) return false;
+-        if (rows != limit_ && rows != 1 && rows != 2 && rows != 4 && rows != 8) return false;
++        if (rows > std::min<std::size_t>(16,limit_) && rows != limit_ && rows != 1 && rows != 2 && rows != 4 && rows != 8) return false;
+         if (!storage_) storage_ = std::make_unique<Storage>();
+         return true;
+     }
+@@ -178,7 +165,7 @@ public:
+     float* hidden() const { return storage_->hidden.get(); }
+     CacheRow* metadata() const { return storage_->metadata.get(); }
+
+-    void run(const std::vector<PhiDecoderLayer>& layers, std::size_t rows) {
++    void record(const std::vector<PhiDecoderLayer>& layers, std::size_t rows) {
+         auto& s = *storage_;
+         if (!plans_[rows]) {
+             cudaGraph_t graph = nullptr;
+@@ -197,6 +184,10 @@ public:
+             cudaGraphDestroy(graph);
+             cuda_ops::check(status,"instantiate decoder graph");
+         }
++    }
++
++    void run(const std::vector<PhiDecoderLayer>& layers, std::size_t rows) {
++        record(layers, rows);
+         cuda_ops::check(cudaGraphLaunch(plans_[rows], nullptr), "replay decoder graph");
+     }
+ };
+@@ -204,6 +195,27 @@ thread_local DecodeGraphs* DecodeGraphs::current = nullptr;
+
+ }
+
++struct PhiTinyMoEModel::GraphStorage : DecodeGraphs { using DecodeGraphs::DecodeGraphs; };
++
++PhiTinyMoEModel::PhiTinyMoEModel(const std::string& model_file) {
++    bind_local_gpu();
++    const ModelLoader loader(model_file);
++
++    embeddings_ = loader.load_weight("model.embed_tokens.weight");
++    final_norm_weight_ = loader.load_weight("model.norm.weight");
++    final_norm_bias_ = loader.load_weight("model.norm.bias");
++    lm_head_ = Linear(loader, "lm_head.weight", "lm_head.bias");
++    layers_.reserve(mc26::NUM_LAYERS);
++    for (std::size_t i = 0; i < mc26::NUM_LAYERS; ++i) layers_.emplace_back(loader, i);
++    if (cuda_ops::available()) {
++        const auto limit = batch_limit("MC_BATCH_SIZE", 1);
++        graphs_ = std::make_shared<GraphStorage>(limit);
++        for (std::size_t rows=1; rows<=std::min<std::size_t>(16,limit); ++rows) {
++            if (graphs_->prepare(rows,layers_.size())) graphs_->record(layers_,rows);
++        }
++    }
++}
++
+ struct PhiTinyMoEModel::Request {
+     std::size_t slot;
+     std::vector<int> input;
+@@ -555,7 +567,11 @@ void PhiTinyMoEModel::generate_decode(std::size_t max_new_tokens) const {
+     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+     MPI_Comm_size(MPI_COMM_WORLD, &size);
+     const auto limit = batch_limit("MC_BATCH_SIZE", 1);
+-    DecodeGraphs graphs(limit);
++    struct BindGraphs {
++        DecodeGraphs* previous = DecodeGraphs::current;
++        explicit BindGraphs(DecodeGraphs* next) { DecodeGraphs::current = next; }
++        ~BindGraphs() { DecodeGraphs::current = previous; }
++    } bind_graphs(graphs_.get());
+     if (rank != 0) return serve_remote(max_new_tokens);
+
+     ReadyQueue queue;
