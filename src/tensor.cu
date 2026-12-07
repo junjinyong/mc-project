@@ -700,11 +700,17 @@ __device__ void mma_16x8(float* accum, const uint4& a, unsigned b0, unsigned b1)
 
 // Each warp reuses its activations across two adjacent output tiles. For large
 // prefills, also reuse each weight fragment across two adjacent token tiles.
-template<int row_tiles>
+template<int row_tiles, bool pair_kv = false>
 __global__ void prefill_qo_projection(const uint4* input, const uint4* weight, float* partial,
-                                     int mt, int nt, int kt) {
+                                     int mt, int nt, int kt, const uint4* value_weight = nullptr) {
     const int first_m = blockIdx.y * row_tiles;
-    const int tile_n = blockIdx.x*8 + (threadIdx.x/32)*2;
+    int block_n = blockIdx.x;
+    if (pair_kv && block_n >= nt/8) {
+        block_n -= nt/8;
+        weight = value_weight;
+        partial += gridDim.z * mt * nt * 256;
+    }
+    const int tile_n = block_n*8 + (threadIdx.x/32)*2;
     const int lane = threadIdx.x % 32;
     const int first = blockIdx.z * kt / gridDim.z, end = (blockIdx.z+1) * kt / gridDim.z;
     float total[row_tiles][2][8]{};
@@ -992,6 +998,25 @@ __global__ void decode_qkv_product(const __half* input, float* partial, Projecti
                        split*qkv_kt/splits,(split+1)*qkv_kt/splits,partial+split*16*width+tile*256);
 }
 
+// Each warp computes one original K split. Reducing in the original order
+// inside the CTA avoids one global partial tensor and its finish kernel.
+__global__ void fused_decode_output(const uint4* input, int rows, ProjectionOutput target) {
+    constexpr int width = mc26::HIDDEN_SIZE;
+    constexpr int splits = (512 + width/64 - 1)/(width/64);
+    constexpr int kt = q_width/16;
+    static_assert(splits == 8 && kt%8 == 0);
+    __shared__ float partial[splits][256];
+    const int split = threadIdx.x/32, tile = blockIdx.x;
+    packed_decode_tile(input,target.weight,tile,kt,split*kt/splits,(split+1)*kt/splits,partial[split]);
+    __syncthreads();
+    const int row = threadIdx.x/16, col = tile*16 + threadIdx.x%16;
+    if (row >= rows) return;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < splits; ++s) sum += partial[s][threadIdx.x];
+    target.output[row*width+col] = sum*target.weight.inverse_scale + (target.bias ? target.bias[col] : 0.0f);
+}
+
 __global__ void finish_decode_qkv(const float* partial, int rows, ProjectionOutput q,
                                   ProjectionOutput k, ProjectionOutput v) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1059,13 +1084,14 @@ PackedMatrix::PackedMatrix(TensorInput matrix) {
     const float scale = weight_scale(matrix);
     constexpr int hidden = mc26::HIDDEN_SIZE, query = mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM;
     const bool prefill_qo = ((n == query && k == hidden) || (n == hidden && k == query)) && n%128 == 0;
-    auto storage = std::make_shared<Storage>(matrix.host.size(), prefill_qo);
+    const bool prefill_kv = n == kv_width && k == hidden;
+    auto storage = std::make_shared<Storage>(matrix.host.size(), prefill_qo || prefill_kv);
     storage->n = n; storage->k = k; storage->inverse_scale = 1.0f / scale;
     const auto blocks = (matrix.host.size()+255)/256;
     pack_matrix_tiles<false><<<blocks,256>>>(matrix.device_data, storage->weight.get(), n, k, scale);
     pack_matrix_tiles<true><<<blocks,256>>>(matrix.device_data,storage->compact.get(),n,k,scale);
     encode_expert_tiles<<<blocks,32>>>(reinterpret_cast<unsigned*>(storage->compact.get()),storage->base.get());
-    if (prefill_qo)
+    if (prefill_qo || prefill_kv)
         pack_matrix_tiles<true><<<blocks,256>>>(matrix.device_data, storage->lane_packed.get(), n, k, scale);
     cuda_ops::check(cudaGetLastError(), "pack tensor core weights");
     storage_ = std::move(storage);
@@ -1075,7 +1101,7 @@ bool PackedMatrix::project(const float* x, const float* bias, float* y, std::siz
     if (!storage_ || !rows) return false;
     const int n = storage_->n, k = storage_->k, mt = (rows+15)/16, nt = n/16, kt = k/16;
     const int blocks = mt*((nt+3)/4);
-    const bool prefill_qo = storage_->lane_packed.get() && rows > 16;
+    const bool prefill_qo = storage_->lane_packed.get() && n != kv_width && rows > 16;
     int splits = std::min(std::max(1, kt/8), (512+blocks-1)/blocks);
     if (prefill_qo) {
         const int output_blocks = mt * (nt/8);
@@ -1084,11 +1110,18 @@ bool PackedMatrix::project(const float* x, const float* bias, float* y, std::siz
         while (output_blocks*splits < 1024 && splits < kt/8) splits *= 2;
     }
     cuda_ops::DeviceBuffer<__half> input(std::size_t(mt)*kt*512);
-    cuda_ops::DeviceBuffer<float> partial(std::size_t(splits)*mt*nt*256);
+    const bool fused_output = rows <= 16 && n == mc26::HIDDEN_SIZE && k == q_width;
+    cuda_ops::DeviceBuffer<float> partial(fused_output ? 0 : std::size_t(splits)*mt*nt*256);
     const auto stream = cuda_ops::forward_stream();
     const int input_blocks = (mt*16*k+255)/256;
     if (rows <= 16) {
         pack_activation_tiles<true><<<input_blocks,256,0,stream>>>(x,input.get(),rows,k);
+        if (fused_output) {
+            fused_decode_output<<<nt,256,0,stream>>>(reinterpret_cast<const uint4*>(input.get()),rows,
+                                                     ProjectionOutput{view(),bias,y});
+            cuda_ops::check(cudaGetLastError(), "local output reduction");
+            return true;
+        }
         packed_decode_projection<<<dim3((nt+3)/4,1,splits),128,0,stream>>>(
             reinterpret_cast<const uint4*>(input.get()),view(),partial.get(),nt,kt);
     } else if (prefill_qo) {
@@ -1123,6 +1156,60 @@ void tensor_ops::project_decode_qkv(const float* x, int rows, ProjectionOutput q
     const int elements = rows*(q_width + 2*kv_width);
     finish_decode_qkv<<<(elements+255)/256,256,0,stream>>>(partial.get(),rows,q,k,v);
     cuda_ops::check(cudaGetLastError(), "grouped decode Q/K/V");
+}
+
+namespace {
+template<int row_tiles>
+void prefill_products(const uint4* input, float* partial, int mt, int qs, int ks,
+                      ProjectionOutput q, ProjectionOutput k, ProjectionOutput v, cudaStream_t stream) {
+    const int row_groups = (mt + row_tiles - 1) / row_tiles;
+    prefill_qo_projection<row_tiles><<<dim3(q_width/128,row_groups,qs),128,0,stream>>>(
+        input, static_cast<const uint4*>(q.weight.data), partial, mt, q_width/16, qkv_kt);
+    prefill_qo_projection<row_tiles,true><<<dim3(2*kv_width/128,row_groups,ks),128,0,stream>>>(
+        input, static_cast<const uint4*>(k.weight.data), partial + qs*mt*16*q_width, mt,
+        kv_width/16, qkv_kt, static_cast<const uint4*>(v.weight.data));
+}
+
+__global__ void finish_prefill_qkv(const float* partial, int rows, int mt, int qs, int ks,
+                                   ProjectionOutput q, ProjectionOutput k, ProjectionOutput v) {
+    int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < rows*q_width) {
+        finish_element(partial, q.bias, q.output, i, q_width, mt, qs, q.weight.inverse_scale);
+        return;
+    }
+    i -= rows*q_width;
+    if (i >= 2*rows*kv_width) return;
+    partial += qs*mt*16*q_width;
+    if (i >= rows*kv_width) {
+        i -= rows*kv_width;
+        partial += ks*mt*16*kv_width;
+        k = v;
+    }
+    finish_element(partial, k.bias, k.output, i, kv_width, mt, ks, k.weight.inverse_scale);
+}
+}
+
+void tensor_ops::project_prefill_qkv(const float* x, int rows, ProjectionOutput q, ProjectionOutput k,
+                                     ProjectionOutput v) {
+    const int mt = (rows+15)/16;
+    const int kv_blocks_per_split = mt*(kv_width/64);
+    const int ks = std::min(qkv_kt/8, (512+kv_blocks_per_split-1)/kv_blocks_per_split);
+    int qs = 1;
+    while (mt*(q_width/128)*qs < 1024 && qs < qkv_kt/8) qs *= 2;
+    const auto stream = cuda_ops::forward_stream();
+    cuda_ops::DeviceBuffer<__half> input(std::size_t(mt)*qkv_kt*512);
+    cuda_ops::DeviceBuffer<float> partial(std::size_t(mt)*16*(qs*q_width+2*ks*kv_width));
+    pack_activation_tiles<true><<<mt*16*mc26::HIDDEN_SIZE/256,256,0,stream>>>(x,input.get(),rows,mc26::HIDDEN_SIZE);
+    const auto* packed = reinterpret_cast<const uint4*>(input.get());
+    if (rows >= 128) prefill_products<2>(packed, partial.get(), mt, qs, ks, q, k, v, stream);
+    else prefill_products<1>(packed, partial.get(), mt, qs, ks, q, k, v, stream);
+    const int count = rows*(q_width+2*kv_width);
+    finish_prefill_qkv<<<(count+255)/256,256,0,stream>>>(partial.get(),rows,mt,qs,ks,q,k,v);
+    cuda_ops::check(cudaGetLastError(), "grouped prefill Q/K/V");
+}
+
+PackedWeightView PackedMatrix::prefill_view() const {
+    return {storage_->lane_packed.get(), nullptr, storage_->inverse_scale};
 }
 
 PackedWeightView PackedMatrix::view() const {

@@ -1,0 +1,91 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -884,6 +884,61 @@
+     }
+ }
+
++// Equal expert IDs identify two consecutive activation tiles using the same weight.
++template<bool gate_up, int groups>
++__device__ __forceinline__ void prefill_expert_tiles(const uint4* input, float* partial,
++    int nt, int kt, int capacity, const ExpertTile* jobs, const PackedExperts* weights, int m) {
++    const int n = blockIdx.x*4 + threadIdx.x/32, lane = threadIdx.x%32;
++    const int e = jobs[m].expert;
++    const ExpertWeightView view = gate_up ? (n<nt/2 ? weights->gate[e] : weights->up[e]) : weights->down[e];
++    const int weight_offset = (gate_up ? n%(nt/2) : n)*kt;
++    const int first = blockIdx.z*kt/gridDim.z, end = (blockIdx.z+1)*kt/gridDim.z;
++    float total[groups][8]{};
++    for (int chunk=first; chunk<end; chunk+=8) {
++        float high[groups][8]{}, low[groups][8]{};
++        for (int k=chunk; k<min(chunk+8,end); ++k) {
++            const uint4 b = expert_fragment(view,weight_offset+k,lane);
++            #pragma unroll
++            for (int g=0; g<groups; ++g) {
++                const uint4* x = input+((m+g)*kt+k)*64+lane;
++                const uint4 a = x[0], residual = x[32];
++                mma_16x8(high[g],a,b.x,b.y);
++                mma_16x8(high[g]+4,a,b.z,b.w);
++                mma_16x8(low[g],residual,b.x,b.y);
++                mma_16x8(low[g]+4,residual,b.z,b.w);
++            }
++        }
++        #pragma unroll
++        for (int g=0; g<groups; ++g) {
++            #pragma unroll
++            for (int i=0; i<8; ++i) total[g][i] += high[g][i]+low[g][i];
++        }
++    }
++    #pragma unroll
++    for (int g=0; g<groups; ++g) {
++        float* out=partial+((blockIdx.z*capacity+m+g)*nt+n)*256+(lane/4)*16+(lane%4)*2;
++        #pragma unroll
++        for (int half=0; half<2; ++half) {
++            const float* v=total[g]+half*4;
++            *reinterpret_cast<float2*>(out+half*8) = make_float2(v[0],v[1]);
++            *reinterpret_cast<float2*>(out+half*8+128) = make_float2(v[2],v[3]);
++        }
++    }
++}
++template<bool gate_up>
++__global__ void prefill_expert_pairs(const uint4* input, float* partial, int nt, int kt, int capacity,
++                                     const ExpertTile* jobs, const int* count, const PackedExperts* weights) {
++    const int m=blockIdx.y;
++    if (m>=*count) return;
++    const int neighbor=m^1;
++    const bool pair=neighbor<*count && jobs[m].expert==jobs[neighbor].expert;
++    if (pair) {
++        if ((m&1)==0) prefill_expert_tiles<gate_up,2>(input,partial,nt,kt,capacity,jobs,weights,m);
++    } else {
++        prefill_expert_tiles<gate_up,1>(input,partial,nt,kt,capacity,jobs,weights,m);
++    }
++}
++
+ // One 16-row activation tile and one 16-column output tile per warp. Keep
+ // the 8-fragment accumulation groups used by the WMMA projection.
+ __device__ void packed_decode_tile(const uint4* input, PackedWeightView weight,
+@@ -1203,12 +1258,22 @@
+                                    middle(std::size_t(capacity)*16*inner*2);
+     cuda_ops::DeviceBuffer<float> partial(std::size_t(capacity)*16*std::max(splits*2*inner,hidden));
+     pack_expert_inputs<masked><<<dim3(16*hidden/256,capacity),256,0,cuda_ops::forward_stream()>>>(jobs,count,input,packed.get());
+-    native_expert<true,masked><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
+-        reinterpret_cast<const uint4*>(packed.get()),partial.get(),gate_tiles,hidden/16,capacity,jobs,count,weights);
++    if (!masked && rows>=128) {
++        prefill_expert_pairs<true><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
++            reinterpret_cast<const uint4*>(packed.get()),partial.get(),gate_tiles,hidden/16,capacity,jobs,count,weights);
++    } else {
++        native_expert<true,masked><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
++            reinterpret_cast<const uint4*>(packed.get()),partial.get(),gate_tiles,hidden/16,capacity,jobs,count,weights);
++    }
+     activate_experts<masked><<<dim3(16*inner/256,capacity),256,0,cuda_ops::forward_stream()>>>(
+         jobs,count,weights,partial.get(),middle.get(),capacity,splits);
+-    native_expert<false,masked><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
+-        reinterpret_cast<const uint4*>(middle.get()),partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
++    if (!masked && rows>=128) {
++        prefill_expert_pairs<false><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
++            reinterpret_cast<const uint4*>(middle.get()),partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
++    } else {
++        native_expert<false,masked><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
++            reinterpret_cast<const uint4*>(middle.get()),partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
++    }
+     combine_down<<<(rows*hidden+255)/256,256,0,cuda_ops::forward_stream()>>>(
+         jobs,weights,packed_rows,partial.get(),output,rows*hidden,residual);
+     cuda_ops::check(cudaGetLastError(), "tensor core expert projections");

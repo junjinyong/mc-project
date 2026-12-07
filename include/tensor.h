@@ -174,6 +174,7 @@ public:
     PackedMatrix() = default;
     explicit PackedMatrix(TensorInput matrix);
     PackedWeightView view() const;
+    PackedWeightView prefill_view() const;
     bool project(const float* x, const float* bias, float* y, std::size_t rows) const;
 private:
     struct Storage;
@@ -181,6 +182,7 @@ private:
 };
 
 namespace tensor_ops {
+void project_prefill_qkv(const float* input, int rows, ProjectionOutput q, ProjectionOutput k, ProjectionOutput v);
 void project_decode_qkv(const float* input, int rows, ProjectionOutput q, ProjectionOutput k, ProjectionOutput v);
 void project_experts(const ExpertTile* jobs, const int* count, int capacity,
                      const PackedExperts* weights, const float* input, float* output,

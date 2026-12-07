@@ -1,0 +1,48 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -992,6 +992,25 @@
+                        split*qkv_kt/splits,(split+1)*qkv_kt/splits,partial+split*16*width+tile*256);
+ }
+
++// Each warp computes one original K split. Reducing in the original order
++// inside the CTA avoids one global partial tensor and its finish kernel.
++__global__ void fused_decode_output(const uint4* input, int rows, ProjectionOutput target) {
++    constexpr int width = mc26::HIDDEN_SIZE;
++    constexpr int splits = (512 + width/64 - 1)/(width/64);
++    constexpr int kt = q_width/16;
++    static_assert(splits == 8 && kt%8 == 0);
++    __shared__ float partial[splits][256];
++    const int split = threadIdx.x/32, tile = blockIdx.x;
++    packed_decode_tile(input,target.weight,tile,kt,split*kt/splits,(split+1)*kt/splits,partial[split]);
++    __syncthreads();
++    const int row = threadIdx.x/16, col = tile*16 + threadIdx.x%16;
++    if (row >= rows) return;
++    float sum = 0.0f;
++    #pragma unroll
++    for (int s = 0; s < splits; ++s) sum += partial[s][threadIdx.x];
++    target.output[row*width+col] = sum*target.weight.inverse_scale + (target.bias ? target.bias[col] : 0.0f);
++}
++
+ __global__ void finish_decode_qkv(const float* partial, int rows, ProjectionOutput q,
+                                   ProjectionOutput k, ProjectionOutput v) {
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+@@ -1084,11 +1103,18 @@
+         while (output_blocks*splits < 1024 && splits < kt/8) splits *= 2;
+     }
+     cuda_ops::DeviceBuffer<__half> input(std::size_t(mt)*kt*512);
+-    cuda_ops::DeviceBuffer<float> partial(std::size_t(splits)*mt*nt*256);
++    const bool fused_output = rows <= 16 && n == mc26::HIDDEN_SIZE && k == q_width;
++    cuda_ops::DeviceBuffer<float> partial(fused_output ? 0 : std::size_t(splits)*mt*nt*256);
+     const auto stream = cuda_ops::forward_stream();
+     const int input_blocks = (mt*16*k+255)/256;
+     if (rows <= 16) {
+         pack_activation_tiles<true><<<input_blocks,256,0,stream>>>(x,input.get(),rows,k);
++        if (fused_output) {
++            fused_decode_output<<<nt,256,0,stream>>>(reinterpret_cast<const uint4*>(input.get()),rows,
++                                                     ProjectionOutput{view(),bias,y});
++            cuda_ops::check(cudaGetLastError(), "local output reduction");
++            return true;
++        }
+         packed_decode_projection<<<dim3((nt+3)/4,1,splits),128,0,stream>>>(
+             reinterpret_cast<const uint4*>(input.get()),view(),partial.get(),nt,kt);
+     } else if (prefill_qo) {

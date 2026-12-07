@@ -1,0 +1,5 @@
+kernel	block	grid	us	dram_read_B	dram_write_B	l2_read_B	l2_write_B	eligible_warps	dram_pct	active_warps_pct
+decode_qkv_product	(128, 1, 1)	(1024, 1, 1)	30.944	19268864	4024704	26258080	4214272	0.25	82.73	57.39
+fused_decode_output	(256, 1, 1)	(256, 1, 1)	21.312	12793216	2320384	24050080	270304	0.23	77.98	51.58
+fused_decode_qkv	(512, 1, 1)	(192, 1, 1)	37.216	19315584	2475392	60321952	214848	0.23	64.30	61.65
+packed_decode_projection	(128, 1, 1)	(64, 1, 8)	21.888	12717312	2715392	18307872	2104064	0.24	77.53	47.90
