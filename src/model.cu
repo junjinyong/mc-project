@@ -395,9 +395,11 @@ void PhiTinyMoEModel::forward_batch(const std::vector<Request*>& group, std::vec
         const bool staged = group.size() <= LogitTransfer::max_rows;
         cuda_ops::DeviceBuffer<float> overflow(staged ? 0 : group.size() * mc26::VOCAB_SIZE);
         float* output = staged ? transfer.acquire() : overflow.get();
-        lm_head_.forward_device(norm.get(), output, group.size());
         cuda_ops::DeviceBuffer<int> sampled(group.size());
-        tensor_ops::argmax_device(output, mc26::VOCAB_SIZE, sampled.get(), group.size());
+        if (!tensor_ops::project_greedy_head(norm.get(), group.size(), lm_head_.target(output), sampled.get())) {
+            lm_head_.forward_device(norm.get(), output, group.size());
+            tensor_ops::argmax_device(output, mc26::VOCAB_SIZE, sampled.get(), group.size());
+        }
         sampled.download(next.data());
         if (staged) {
             transfer.start(group);

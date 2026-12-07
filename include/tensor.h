@@ -149,6 +149,11 @@ struct PackedWeightView {
 };
 using ExpertWeightView = PackedWeightView;
 
+struct CacheRow {
+    float *keys, *values;
+    unsigned position;
+};
+
 struct ProjectionOutput {
     PackedWeightView weight;
     const float* bias;
@@ -182,8 +187,10 @@ private:
 };
 
 namespace tensor_ops {
+bool project_greedy_head(const float* input, std::size_t rows, ProjectionOutput head, int* tokens);
 void project_prefill_qkv(const float* input, int rows, ProjectionOutput q, ProjectionOutput k, ProjectionOutput v);
-void project_decode_qkv(const float* input, int rows, ProjectionOutput q, ProjectionOutput k, ProjectionOutput v);
+void project_decode_qkv(const float* input, int rows, ProjectionOutput q, ProjectionOutput k,
+                        ProjectionOutput v, const CacheRow* cache = nullptr);
 void project_experts(const ExpertTile* jobs, const int* count, int capacity,
                      const PackedExperts* weights, const float* input, float* output,
                      const int* packed_rows, int rows, bool residual);

@@ -691,6 +691,37 @@ __global__ void pack_activation_tiles(const float* input, __half* packed, int m,
     packed[offset+256] = __float2half_rn(x - __half2float(hi));
 }
 
+// One warp materializes one 16x16 activation tile in native MMA lane order.
+// Adjacent four-lane groups read eight contiguous floats; all lanes store uint4.
+__global__ void pack_prefill_lanes(const float* input, uint4* packed, int rows, int width) {
+    const int lane = threadIdx.x % 32;
+    const int tile_col = blockIdx.x*4 + threadIdx.x/32;
+    const int tile_row = blockIdx.y;
+    const int row_start = tile_row*16 + lane/4;
+    const int col_start = tile_col*16 + (lane%4)*2;
+    unsigned hi_words[4], lo_words[4];
+    #pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+        const int row = row_start + (pair%2)*8;
+        const int col = col_start + (pair/2)*8;
+        const float2 x = row < rows ? *reinterpret_cast<const float2*>(input + row*width + col) : make_float2(0,0);
+        const __half2 hi = __float22half2_rn(x);
+        const float2 rounded = __half22float2(hi);
+        const __half2_raw high = hi;
+        const __half2_raw low = __floats2half2_rn(x.x-rounded.x, x.y-rounded.y);
+        hi_words[pair] = unsigned(high.x) | (unsigned(high.y) << 16);
+        lo_words[pair] = unsigned(low.x) | (unsigned(low.y) << 16);
+    }
+    const int offset = (tile_row*(width/16) + tile_col)*64 + lane;
+    packed[offset]    = make_uint4(hi_words[0],hi_words[1],hi_words[2],hi_words[3]);
+    packed[offset+32] = make_uint4(lo_words[0],lo_words[1],lo_words[2],lo_words[3]);
+}
+
+void pack_prefill(const float* input, __half* packed, int rows, int width, cudaStream_t stream) {
+    pack_prefill_lanes<<<dim3(width/64,(rows+15)/16),128,0,stream>>>(
+        input,reinterpret_cast<uint4*>(packed),rows,width);
+}
+
 __device__ void mma_16x8(float* accum, const uint4& a, unsigned b0, unsigned b1) {
     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -1002,6 +1033,62 @@ __global__ void finish_projection(const float* partial, const float* bias, float
     if (i < m*n) finish_element(partial, bias, output, i, n, mt, splits, inverse_scale);
 }
 
+struct LogitWinner { float score; int id; };
+
+__device__ __forceinline__ LogitWinner better_logit(LogitWinner a, LogitWinner b) {
+    return (b.score > a.score || (b.score == a.score && b.id < a.id)) ? b : a;
+}
+
+__device__ __forceinline__ LogitWinner warp_max_logit(LogitWinner best) {
+    #pragma unroll
+    for (int delta = 16; delta > 0; delta /= 2) {
+        LogitWinner peer{__shfl_down_sync(0xffffffff, best.score, delta),
+                         __shfl_down_sync(0xffffffff, best.id, delta)};
+        best = better_logit(best, peer);
+    }
+    return best;
+}
+
+constexpr int vocab = mc26::VOCAB_SIZE;
+constexpr int vocab_group = 128;
+constexpr int vocab_groups = (vocab + vocab_group - 1) / vocab_group;
+
+// Each warp writes 128 logits and remembers their first maximal index.
+__global__ void finish_head_groups(const float* partial, ProjectionOutput head, LogitWinner* winners) {
+    const int group = blockIdx.x*8 + threadIdx.x/32, row = blockIdx.y, lane = threadIdx.x%32;
+    if (group >= vocab_groups) return;
+    LogitWinner best{-CUDART_INF_F, vocab};
+    #pragma unroll
+    for (int item=0; item<vocab_group/32; ++item) {
+        const int col = group*vocab_group + item*32 + lane;
+        if (col >= vocab) continue;
+        const int offset = (col/16)*256 + row*16 + col%16;
+        float sum = 0.0f;
+        sum += partial[offset];
+        sum += partial[16*vocab + offset];
+        const float value = sum*head.weight.inverse_scale + (head.bias ? head.bias[col] : 0.0f);
+        head.output[row*vocab + col] = value;
+        best = better_logit(best, {value,col});
+    }
+    best = warp_max_logit(best);
+    if (lane == 0) winners[row*vocab_groups + group] = best;
+}
+
+__global__ void finish_head_argmax(const LogitWinner* groups, const float* logits, int* tokens) {
+    static_assert(vocab_groups <= 256);
+    __shared__ LogitWinner warps[8];
+    const int row = blockIdx.x, lane = threadIdx.x%32, warp = threadIdx.x/32;
+    const LogitWinner empty{-CUDART_INF_F, vocab};
+    LogitWinner best = threadIdx.x < vocab_groups ? groups[row*vocab_groups + threadIdx.x] : empty;
+    best = warp_max_logit(best);
+    if (lane == 0) warps[warp] = best;
+    __syncthreads();
+    if (warp == 0) {
+        best = warp_max_logit(lane < 8 ? warps[lane] : empty);
+        if (lane == 0) tokens[row] = isnan(logits[row*vocab]) ? 0 : best.id;
+    }
+}
+
 constexpr int q_width = mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM;
 constexpr int kv_width = mc26::NUM_KV_HEADS * mc26::HEAD_DIM;
 constexpr int qkv_kt = mc26::HIDDEN_SIZE / 16;
@@ -1051,6 +1138,51 @@ __global__ void fused_decode_output(const uint4* input, int rows, ProjectionOutp
     #pragma unroll
     for (int s = 0; s < splits; ++s) sum += partial[s][threadIdx.x];
     target.output[row*width+col] = sum*target.weight.inverse_scale + (target.bias ? target.bias[col] : 0.0f);
+}
+
+// Pair columns from the two RoPE half-heads within each warp. Each lane
+// reduces one output, then exchanges its partner before writing Q or cached K.
+template<int width, int splits>
+__device__ __forceinline__ float reduce_decode_column(const float* partial, ProjectionOutput target,
+                                                       int row, int col) {
+    const int offset = (col/16)*256 + row*16 + col%16;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int s=0; s<splits; ++s) sum += partial[s*16*width+offset];
+    return sum*target.weight.inverse_scale + (target.bias ? target.bias[col] : 0.0f);
+}
+
+__global__ void finish_cached_qkv(const float* partial, int rows, ProjectionOutput q,
+                                  ProjectionOutput k, ProjectionOutput v, const CacheRow* cache) {
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    const int query_end = rows*q_width, key_end = query_end + rows*kv_width;
+    if (i >= key_end + rows*kv_width) return;
+    if (i >= key_end) {
+        const int row = (i-key_end)/kv_width, col = (i-key_end)%kv_width;
+        const CacheRow meta = cache[row];
+        meta.values[meta.position*kv_width+col] = reduce_decode_column<kv_width,kv_splits>(
+            partial+q_partials+kv_partials,v,row,col);
+        return;
+    }
+    constexpr int dim=mc26::HEAD_DIM, half=dim/2;
+    static_assert(half%16==0);
+    const bool query = i < query_end;
+    const int row = query ? i/q_width : (i-query_end)/kv_width;
+    const int index = query ? i%q_width : (i-query_end)%kv_width;
+    const int j = (index%dim)/32*16 + index%16;
+    const bool upper = (index & 16) != 0;
+    const int col = (index/dim)*dim+j+(upper ? half : 0);
+    const float side = query ? reduce_decode_column<q_width,q_splits>(partial,q,row,col)
+                             : reduce_decode_column<kv_width,kv_splits>(partial+q_partials,k,row,col);
+    const float partner = __shfl_xor_sync(0xffffffffu,side,16);
+    const CacheRow meta = cache[row];
+    const float theta = float(meta.position)*powf(mc26::ROPE_THETA,-2.0f*float(j)/float(dim));
+    const float c=cosf(theta), s=sinf(theta);
+    // Match the store-rounded operands and the multiply-add contraction of rotate_and_append.
+    const float value = upper ? __fmaf_rn(partner, s, __fmul_rn(side, c))
+                              : __fmaf_rn(side, c, -__fmul_rn(partner, s));
+    if (query) q.output[row*q_width+col]=value;
+    else meta.keys[meta.position*kv_width+col]=value;
 }
 
 __global__ void finish_decode_qkv(const float* partial, int rows, ProjectionOutput q,
@@ -1161,7 +1293,7 @@ bool PackedMatrix::project(const float* x, const float* bias, float* y, std::siz
         packed_decode_projection<<<dim3((nt+3)/4,1,splits),128,0,stream>>>(
             reinterpret_cast<const uint4*>(input.get()),view(),partial.get(),nt,kt);
     } else if (prefill_qo) {
-        pack_activation_tiles<true><<<input_blocks,256,0,stream>>>(x,input.get(),rows,k);
+        pack_prefill(x,input.get(),rows,k,stream);
         const auto* packed_input = reinterpret_cast<const uint4*>(input.get());
         const auto* packed_weight = reinterpret_cast<const uint4*>(storage_->lane_packed.get());
         if (rows >= 128) {
@@ -1181,16 +1313,39 @@ bool PackedMatrix::project(const float* x, const float* bias, float* y, std::siz
     return true;
 }
 
+// Keep the native vocabulary product and its split-K accumulation order.
+bool tensor_ops::project_greedy_head(const float* x, std::size_t rows, ProjectionOutput head, int* tokens) {
+    if (rows == 0 || rows > 16 || !head.weight.data) return false;
+    constexpr int nt = vocab/16, kt = mc26::HIDDEN_SIZE/16, splits = 2;
+    constexpr int blocks = (nt+3)/4;
+    static_assert(vocab%16 == 0 && (512+blocks-1)/blocks == splits);
+    cuda_ops::DeviceBuffer<__half> input(kt*512);
+    cuda_ops::DeviceBuffer<float> partial(splits*nt*256);
+    cuda_ops::DeviceBuffer<LogitWinner> groups(rows*vocab_groups);
+    const auto stream = cuda_ops::forward_stream();
+    pack_activation_tiles<true><<<mc26::HIDDEN_SIZE/16,256,0,stream>>>(
+        x,input.get(),rows,mc26::HIDDEN_SIZE);
+    packed_decode_projection<<<dim3(blocks,1,splits),128,0,stream>>>(
+        reinterpret_cast<const uint4*>(input.get()),head.weight,partial.get(),nt,kt);
+    finish_head_groups<<<dim3((vocab_groups+7)/8,rows),256,0,stream>>>(partial.get(),head,groups.get());
+    finish_head_argmax<<<rows,256,0,stream>>>(groups.get(),head.output,tokens);
+    cuda_ops::check(cudaGetLastError(), "vocabulary projection and greedy IDs");
+    return true;
+}
+
 // All three products consume the same padded 16-row activation tile.
 void tensor_ops::project_decode_qkv(const float* x, int rows, ProjectionOutput q, ProjectionOutput k,
-                                    ProjectionOutput v) {
+                                    ProjectionOutput v, const CacheRow* cache) {
     const auto stream = cuda_ops::forward_stream();
     cuda_ops::DeviceBuffer<__half> input(qkv_kt*512);
     cuda_ops::DeviceBuffer<float> partial(q_partials + 2*kv_partials);
     pack_activation_tiles<true><<<16*mc26::HIDDEN_SIZE/256,256,0,stream>>>(x,input.get(),rows,mc26::HIDDEN_SIZE);
     decode_qkv_product<<<q_blocks+2*kv_blocks,128,0,stream>>>(input.get(),partial.get(),q,k,v);
     const int elements = rows*(q_width + 2*kv_width);
-    finish_decode_qkv<<<(elements+255)/256,256,0,stream>>>(partial.get(),rows,q,k,v);
+    if (cache)
+        finish_cached_qkv<<<(elements+127)/128,128,0,stream>>>(partial.get(),rows,q,k,v,cache);
+    else
+        finish_decode_qkv<<<(elements+255)/256,256,0,stream>>>(partial.get(),rows,q,k,v);
     cuda_ops::check(cudaGetLastError(), "grouped decode Q/K/V");
 }
 
@@ -1235,7 +1390,7 @@ void tensor_ops::project_prefill_qkv(const float* x, int rows, ProjectionOutput 
     const auto stream = cuda_ops::forward_stream();
     cuda_ops::DeviceBuffer<__half> input(std::size_t(mt)*qkv_kt*512);
     cuda_ops::DeviceBuffer<float> partial(std::size_t(mt)*16*(qs*q_width+2*ks*kv_width));
-    pack_activation_tiles<true><<<mt*16*mc26::HIDDEN_SIZE/256,256,0,stream>>>(x,input.get(),rows,mc26::HIDDEN_SIZE);
+    pack_prefill(x,input.get(),rows,mc26::HIDDEN_SIZE,stream);
     const auto* packed = reinterpret_cast<const uint4*>(input.get());
     if (rows >= 128) prefill_products<2>(packed, partial.get(), mt, qs, ks, q, k, v, stream);
     else prefill_products<1>(packed, partial.get(), mt, qs, ks, q, k, v, stream);

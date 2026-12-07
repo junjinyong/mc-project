@@ -49,11 +49,6 @@ Tensor combine_experts(const Tensor& packed, const std::vector<std::size_t>& slo
 void attention_context(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out);
 }
 
-struct CacheRow {
-    float *keys, *values;
-    unsigned position;
-};
-
 // One layer of one request. Keys already include RoPE at their absolute positions.
 class KVCache {
 public:

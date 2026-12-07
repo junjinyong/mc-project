@@ -1,0 +1,118 @@
+--- a/include/tensor.h
++++ b/include/tensor.h
+@@ -182,6 +182,7 @@
+ };
+
+ namespace tensor_ops {
++bool project_greedy_head(const float* input, std::size_t rows, ProjectionOutput head, int* tokens);
+ void project_prefill_qkv(const float* input, int rows, ProjectionOutput q, ProjectionOutput k, ProjectionOutput v);
+ void project_decode_qkv(const float* input, int rows, ProjectionOutput q, ProjectionOutput k, ProjectionOutput v);
+ void project_experts(const ExpertTile* jobs, const int* count, int capacity,
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -1002,6 +1002,62 @@
+     if (i < m*n) finish_element(partial, bias, output, i, n, mt, splits, inverse_scale);
+ }
+
++struct LogitWinner { float score; int id; };
++
++__device__ __forceinline__ LogitWinner better_logit(LogitWinner a, LogitWinner b) {
++    return (b.score > a.score || (b.score == a.score && b.id < a.id)) ? b : a;
++}
++
++__device__ __forceinline__ LogitWinner warp_max_logit(LogitWinner best) {
++    #pragma unroll
++    for (int delta = 16; delta > 0; delta /= 2) {
++        LogitWinner peer{__shfl_down_sync(0xffffffff, best.score, delta),
++                         __shfl_down_sync(0xffffffff, best.id, delta)};
++        best = better_logit(best, peer);
++    }
++    return best;
++}
++
++constexpr int vocab = mc26::VOCAB_SIZE;
++constexpr int vocab_group = 128;
++constexpr int vocab_groups = (vocab + vocab_group - 1) / vocab_group;
++
++// Each warp writes 128 logits and remembers their first maximal index.
++__global__ void finish_head_groups(const float* partial, ProjectionOutput head, LogitWinner* winners) {
++    const int group = blockIdx.x*8 + threadIdx.x/32, row = blockIdx.y, lane = threadIdx.x%32;
++    if (group >= vocab_groups) return;
++    LogitWinner best{-CUDART_INF_F, vocab};
++    #pragma unroll
++    for (int item=0; item<vocab_group/32; ++item) {
++        const int col = group*vocab_group + item*32 + lane;
++        if (col >= vocab) continue;
++        const int offset = (col/16)*256 + row*16 + col%16;
++        float sum = 0.0f;
++        sum += partial[offset];
++        sum += partial[16*vocab + offset];
++        const float value = sum*head.weight.inverse_scale + (head.bias ? head.bias[col] : 0.0f);
++        head.output[row*vocab + col] = value;
++        best = better_logit(best, {value,col});
++    }
++    best = warp_max_logit(best);
++    if (lane == 0) winners[row*vocab_groups + group] = best;
++}
++
++__global__ void finish_head_argmax(const LogitWinner* groups, const float* logits, int* tokens) {
++    static_assert(vocab_groups <= 256);
++    __shared__ LogitWinner warps[8];
++    const int row = blockIdx.x, lane = threadIdx.x%32, warp = threadIdx.x/32;
++    const LogitWinner empty{-CUDART_INF_F, vocab};
++    LogitWinner best = threadIdx.x < vocab_groups ? groups[row*vocab_groups + threadIdx.x] : empty;
++    best = warp_max_logit(best);
++    if (lane == 0) warps[warp] = best;
++    __syncthreads();
++    if (warp == 0) {
++        best = warp_max_logit(lane < 8 ? warps[lane] : empty);
++        if (lane == 0) tokens[row] = isnan(logits[row*vocab]) ? 0 : best.id;
++    }
++}
++
+ constexpr int q_width = mc26::NUM_ATTENTION_HEADS * mc26::HEAD_DIM;
+ constexpr int kv_width = mc26::NUM_KV_HEADS * mc26::HEAD_DIM;
+ constexpr int qkv_kt = mc26::HIDDEN_SIZE / 16;
+@@ -1181,6 +1237,26 @@
+     return true;
+ }
+
++// Keep the native vocabulary product and its split-K accumulation order.
++bool tensor_ops::project_greedy_head(const float* x, std::size_t rows, ProjectionOutput head, int* tokens) {
++    if (rows == 0 || rows > 16 || !head.weight.data) return false;
++    constexpr int nt = vocab/16, kt = mc26::HIDDEN_SIZE/16, splits = 2;
++    constexpr int blocks = (nt+3)/4;
++    static_assert(vocab%16 == 0 && (512+blocks-1)/blocks == splits);
++    cuda_ops::DeviceBuffer<__half> input(kt*512);
++    cuda_ops::DeviceBuffer<float> partial(splits*nt*256);
++    cuda_ops::DeviceBuffer<LogitWinner> groups(rows*vocab_groups);
++    const auto stream = cuda_ops::forward_stream();
++    pack_activation_tiles<true><<<mc26::HIDDEN_SIZE/16,256,0,stream>>>(
++        x,input.get(),rows,mc26::HIDDEN_SIZE);
++    packed_decode_projection<<<dim3(blocks,1,splits),128,0,stream>>>(
++        reinterpret_cast<const uint4*>(input.get()),head.weight,partial.get(),nt,kt);
++    finish_head_groups<<<dim3((vocab_groups+7)/8,rows),256,0,stream>>>(partial.get(),head,groups.get());
++    finish_head_argmax<<<rows,256,0,stream>>>(groups.get(),head.output,tokens);
++    cuda_ops::check(cudaGetLastError(), "vocabulary projection and greedy IDs");
++    return true;
++}
++
+ // All three products consume the same padded 16-row activation tile.
+ void tensor_ops::project_decode_qkv(const float* x, int rows, ProjectionOutput q, ProjectionOutput k,
+                                     ProjectionOutput v) {
+--- a/src/model.cu
++++ b/src/model.cu
+@@ -395,9 +395,11 @@
+         const bool staged = group.size() <= LogitTransfer::max_rows;
+         cuda_ops::DeviceBuffer<float> overflow(staged ? 0 : group.size() * mc26::VOCAB_SIZE);
+         float* output = staged ? transfer.acquire() : overflow.get();
+-        lm_head_.forward_device(norm.get(), output, group.size());
+         cuda_ops::DeviceBuffer<int> sampled(group.size());
+-        tensor_ops::argmax_device(output, mc26::VOCAB_SIZE, sampled.get(), group.size());
++        if (!tensor_ops::project_greedy_head(norm.get(), group.size(), lm_head_.target(output), sampled.get())) {
++            lm_head_.forward_device(norm.get(), output, group.size());
++            tensor_ops::argmax_device(output, mc26::VOCAB_SIZE, sampled.get(), group.size());
++        }
+         sampled.download(next.data());
+         if (staged) {
+             transfer.start(group);

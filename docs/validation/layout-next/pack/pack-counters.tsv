@@ -1,0 +1,8 @@
+metric	base	vector_pack
+gpu__time_duration.sum	12608	10848
+dram__bytes_read.sum	3954176	3955456
+dram__bytes_write.sum	3547520	3044480
+l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum	123392	123365
+l1tex__t_sectors_pipe_lsu_mem_global_op_st.sum	262144	131072
+smsp__sass_inst_executed_op_global_st.sum	65536	8192
+smsp__sass_inst_executed_op_global_ld.sum	30848	15872

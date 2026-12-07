@@ -1,0 +1,58 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -691,6 +691,37 @@
+     packed[offset+256] = __float2half_rn(x - __half2float(hi));
+ }
+
++// One warp materializes one 16x16 activation tile in native MMA lane order.
++// Adjacent four-lane groups read eight contiguous floats; all lanes store uint4.
++__global__ void pack_prefill_lanes(const float* input, uint4* packed, int rows, int width) {
++    const int lane = threadIdx.x % 32;
++    const int tile_col = blockIdx.x*4 + threadIdx.x/32;
++    const int tile_row = blockIdx.y;
++    const int row_start = tile_row*16 + lane/4;
++    const int col_start = tile_col*16 + (lane%4)*2;
++    unsigned hi_words[4], lo_words[4];
++    #pragma unroll
++    for (int pair = 0; pair < 4; ++pair) {
++        const int row = row_start + (pair%2)*8;
++        const int col = col_start + (pair/2)*8;
++        const float2 x = row < rows ? *reinterpret_cast<const float2*>(input + row*width + col) : make_float2(0,0);
++        const __half2 hi = __float22half2_rn(x);
++        const float2 rounded = __half22float2(hi);
++        const __half2_raw high = hi;
++        const __half2_raw low = __floats2half2_rn(x.x-rounded.x, x.y-rounded.y);
++        hi_words[pair] = unsigned(high.x) | (unsigned(high.y) << 16);
++        lo_words[pair] = unsigned(low.x) | (unsigned(low.y) << 16);
++    }
++    const int offset = (tile_row*(width/16) + tile_col)*64 + lane;
++    packed[offset]    = make_uint4(hi_words[0],hi_words[1],hi_words[2],hi_words[3]);
++    packed[offset+32] = make_uint4(lo_words[0],lo_words[1],lo_words[2],lo_words[3]);
++}
++
++void pack_prefill(const float* input, __half* packed, int rows, int width, cudaStream_t stream) {
++    pack_prefill_lanes<<<dim3(width/64,(rows+15)/16),128,0,stream>>>(
++        input,reinterpret_cast<uint4*>(packed),rows,width);
++}
++
+ __device__ void mma_16x8(float* accum, const uint4& a, unsigned b0, unsigned b1) {
+     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+@@ -1161,7 +1192,7 @@
+         packed_decode_projection<<<dim3((nt+3)/4,1,splits),128,0,stream>>>(
+             reinterpret_cast<const uint4*>(input.get()),view(),partial.get(),nt,kt);
+     } else if (prefill_qo) {
+-        pack_activation_tiles<true><<<input_blocks,256,0,stream>>>(x,input.get(),rows,k);
++        pack_prefill(x,input.get(),rows,k,stream);
+         const auto* packed_input = reinterpret_cast<const uint4*>(input.get());
+         const auto* packed_weight = reinterpret_cast<const uint4*>(storage_->lane_packed.get());
+         if (rows >= 128) {
+@@ -1235,7 +1266,7 @@
+     const auto stream = cuda_ops::forward_stream();
+     cuda_ops::DeviceBuffer<__half> input(std::size_t(mt)*qkv_kt*512);
+     cuda_ops::DeviceBuffer<float> partial(std::size_t(mt)*16*(qs*q_width+2*ks*kv_width));
+-    pack_activation_tiles<true><<<mt*16*mc26::HIDDEN_SIZE/256,256,0,stream>>>(x,input.get(),rows,mc26::HIDDEN_SIZE);
++    pack_prefill(x,input.get(),rows,mc26::HIDDEN_SIZE,stream);
+     const auto* packed = reinterpret_cast<const uint4*>(input.get());
+     if (rows >= 128) prefill_products<2>(packed, partial.get(), mt, qs, ks, q, k, v, stream);
+     else prefill_products<1>(packed, partial.get(), mt, qs, ks, q, k, v, stream);

@@ -1,0 +1,5 @@
+rows	context	variant	replay_ns	shared_ld_bank_conflicts	shared_st_bank_conflicts	warp_inst	shared_ld_inst	shared_st_inst
+16	39	direct	15488	0	11952	244884	46576	5552
+16	39	after	13952	0	0	196660	20464	1796
+241	32	direct	30976	2537	221600	3512512	663792	91760
+241	32	after	29824	1033	11128	2775076	293616	28724

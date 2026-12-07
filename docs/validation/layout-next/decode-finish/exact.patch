@@ -1,0 +1,138 @@
+--- a/include/tensor.h
++++ b/include/tensor.h
+@@ -149,6 +149,11 @@
+ };
+ using ExpertWeightView = PackedWeightView;
+
++struct CacheRow {
++    float *keys, *values;
++    unsigned position;
++};
++
+ struct ProjectionOutput {
+     PackedWeightView weight;
+     const float* bias;
+@@ -183,7 +188,8 @@
+
+ namespace tensor_ops {
+ void project_prefill_qkv(const float* input, int rows, ProjectionOutput q, ProjectionOutput k, ProjectionOutput v);
+-void project_decode_qkv(const float* input, int rows, ProjectionOutput q, ProjectionOutput k, ProjectionOutput v);
++void project_decode_qkv(const float* input, int rows, ProjectionOutput q, ProjectionOutput k,
++                        ProjectionOutput v, const CacheRow* cache = nullptr);
+ void project_experts(const ExpertTile* jobs, const int* count, int capacity,
+                      const PackedExperts* weights, const float* input, float* output,
+                      const int* packed_rows, int rows, bool residual);
+--- a/include/layer.h
++++ b/include/layer.h
+@@ -49,11 +49,6 @@
+ void attention_context(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out);
+ }
+
+-struct CacheRow {
+-    float *keys, *values;
+-    unsigned position;
+-};
+-
+ // One layer of one request. Keys already include RoPE at their absolute positions.
+ class KVCache {
+ public:
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -1053,6 +1053,51 @@
+     target.output[row*width+col] = sum*target.weight.inverse_scale + (target.bias ? target.bias[col] : 0.0f);
+ }
+
++// Pair columns from the two RoPE half-heads within each warp. Each lane
++// reduces one output, then exchanges its partner before writing Q or cached K.
++template<int width, int splits>
++__device__ __forceinline__ float reduce_decode_column(const float* partial, ProjectionOutput target,
++                                                       int row, int col) {
++    const int offset = (col/16)*256 + row*16 + col%16;
++    float sum = 0.0f;
++    #pragma unroll
++    for (int s=0; s<splits; ++s) sum += partial[s*16*width+offset];
++    return sum*target.weight.inverse_scale + (target.bias ? target.bias[col] : 0.0f);
++}
++
++__global__ void finish_cached_qkv(const float* partial, int rows, ProjectionOutput q,
++                                  ProjectionOutput k, ProjectionOutput v, const CacheRow* cache) {
++    const int i = blockIdx.x*blockDim.x + threadIdx.x;
++    const int query_end = rows*q_width, key_end = query_end + rows*kv_width;
++    if (i >= key_end + rows*kv_width) return;
++    if (i >= key_end) {
++        const int row = (i-key_end)/kv_width, col = (i-key_end)%kv_width;
++        const CacheRow meta = cache[row];
++        meta.values[meta.position*kv_width+col] = reduce_decode_column<kv_width,kv_splits>(
++            partial+q_partials+kv_partials,v,row,col);
++        return;
++    }
++    constexpr int dim=mc26::HEAD_DIM, half=dim/2;
++    static_assert(half%16==0);
++    const bool query = i < query_end;
++    const int row = query ? i/q_width : (i-query_end)/kv_width;
++    const int index = query ? i%q_width : (i-query_end)%kv_width;
++    const int j = (index%dim)/32*16 + index%16;
++    const bool upper = (index & 16) != 0;
++    const int col = (index/dim)*dim+j+(upper ? half : 0);
++    const float side = query ? reduce_decode_column<q_width,q_splits>(partial,q,row,col)
++                             : reduce_decode_column<kv_width,kv_splits>(partial+q_partials,k,row,col);
++    const float partner = __shfl_xor_sync(0xffffffffu,side,16);
++    const CacheRow meta = cache[row];
++    const float theta = float(meta.position)*powf(mc26::ROPE_THETA,-2.0f*float(j)/float(dim));
++    const float c=cosf(theta), s=sinf(theta);
++    // Match the store-rounded operands and the multiply-add contraction of rotate_and_append.
++    const float value = upper ? __fmaf_rn(partner, s, __fmul_rn(side, c))
++                              : __fmaf_rn(side, c, -__fmul_rn(partner, s));
++    if (query) q.output[row*q_width+col]=value;
++    else meta.keys[meta.position*kv_width+col]=value;
++}
++
+ __global__ void finish_decode_qkv(const float* partial, int rows, ProjectionOutput q,
+                                   ProjectionOutput k, ProjectionOutput v) {
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+@@ -1183,14 +1228,17 @@
+
+ // All three products consume the same padded 16-row activation tile.
+ void tensor_ops::project_decode_qkv(const float* x, int rows, ProjectionOutput q, ProjectionOutput k,
+-                                    ProjectionOutput v) {
++                                    ProjectionOutput v, const CacheRow* cache) {
+     const auto stream = cuda_ops::forward_stream();
+     cuda_ops::DeviceBuffer<__half> input(qkv_kt*512);
+     cuda_ops::DeviceBuffer<float> partial(q_partials + 2*kv_partials);
+     pack_activation_tiles<true><<<16*mc26::HIDDEN_SIZE/256,256,0,stream>>>(x,input.get(),rows,mc26::HIDDEN_SIZE);
+     decode_qkv_product<<<q_blocks+2*kv_blocks,128,0,stream>>>(input.get(),partial.get(),q,k,v);
+     const int elements = rows*(q_width + 2*kv_width);
+-    finish_decode_qkv<<<(elements+255)/256,256,0,stream>>>(partial.get(),rows,q,k,v);
++    if (cache)
++        finish_cached_qkv<<<(elements+127)/128,128,0,stream>>>(partial.get(),rows,q,k,v,cache);
++    else
++        finish_decode_qkv<<<(elements+255)/256,256,0,stream>>>(partial.get(),rows,q,k,v);
+     cuda_ops::check(cudaGetLastError(), "grouped decode Q/K/V");
+ }
+
+--- a/src/layer.cu
++++ b/src/layer.cu
+@@ -535,17 +535,17 @@
+
+ void PhiAttention::forward_device(const float* input, float* output, std::size_t rows,
+                                   const CacheRow* metadata, std::size_t longest) const {
+-    cuda_ops::DeviceBuffer<float> q(rows * query_width), k(rows * kv_width), v(rows * kv_width);
+-    cuda_ops::DeviceBuffer<float> context(rows * query_width);
++    cuda_ops::DeviceBuffer<float> q(rows * query_width), context(rows * query_width);
+     if (rows <= 16) {
+         tensor_ops::project_decode_qkv(input, rows, q_proj_.target(q.get()),
+-                                       k_proj_.target(k.get()), v_proj_.target(v.get()));
++                                       k_proj_.target(nullptr), v_proj_.target(nullptr), metadata);
+     } else {
++        cuda_ops::DeviceBuffer<float> k(rows * kv_width), v(rows * kv_width);
+         tensor_ops::project_prefill_qkv(input, rows, q_proj_.prefill_target(q.get()),
+                                         k_proj_.prefill_target(k.get()), v_proj_.prefill_target(v.get()));
+-    }
+-    rotate_and_append<<<dim3(rows, mc26::NUM_ATTENTION_HEADS + mc26::NUM_KV_HEADS), mc26::HEAD_DIM / 2,0,cuda_ops::forward_stream()>>>(
+-        q.get(), k.get(), v.get(), metadata);
++        rotate_and_append<<<dim3(rows, mc26::NUM_ATTENTION_HEADS + mc26::NUM_KV_HEADS), mc26::HEAD_DIM / 2,0,cuda_ops::forward_stream()>>>(
++            q.get(), k.get(), v.get(), metadata);
++    }
+     attend_device(q.get(),nullptr,nullptr,context.get(),0,metadata,rows,longest);
+     o_proj_.forward_device(context.get(), output, rows);
+ }

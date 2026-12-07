@@ -114,16 +114,13 @@ __global__ void short_attention(const float* q, const float* k, const float* v, 
         v = cache.values;
         count = cache.position + 1;
     }
-    __shared__ float keys[window][dim+1], queries[group][dim], weights[group][window];
+    // The extra vector shifts adjacent key positions by one float4 bank group.
+    __shared__ float4 keys[window][dim/4+1], queries[group][dim/4];
+    __shared__ float weights[group][window];
     const float* query = q + (row*mc26::NUM_ATTENTION_HEADS + qh)*dim;
-    for (int d = lane; d < dim; d += 32) queries[head][d] = query[d];
-    for (int pos = head; pos < count; pos += group) {
-        const float4 key = reinterpret_cast<const float4*>(k + pos*kv_width + kh*dim)[lane];
-        keys[pos][4*lane] = key.x;
-        keys[pos][4*lane+1] = key.y;
-        keys[pos][4*lane+2] = key.z;
-        keys[pos][4*lane+3] = key.w;
-    }
+    queries[head][lane] = reinterpret_cast<const float4*>(query)[lane];
+    for (int pos = head; pos < count; pos += group)
+        keys[pos][lane] = reinterpret_cast<const float4*>(k + pos*kv_width + kh*dim)[lane];
     __syncthreads();
     float score[window/32];
     float maximum = -CUDART_INF_F;
@@ -132,8 +129,14 @@ __global__ void short_attention(const float* q, const float* k, const float* v, 
         const int pos = chunk*32+lane;
         float dot = 0.0f;
         if (pos < count) {
-            #pragma unroll 8
-            for (int d = 0; d < dim; ++d) dot += queries[head][d]*keys[pos][d];
+            #pragma unroll 4
+            for (int d = 0; d < dim/4; ++d) {
+                const float4 a = queries[head][d], b = keys[pos][d];
+                dot += a.x*b.x;
+                dot += a.y*b.y;
+                dot += a.z*b.z;
+                dot += a.w*b.w;
+            }
         }
         score[chunk] = dot/sqrtf(float(dim));
         if (pos < count) maximum = fmaxf(maximum,score[chunk]);
@@ -535,17 +538,17 @@ std::size_t layer_ops::append_cache_rows(const std::vector<AttentionSpan>& spans
 
 void PhiAttention::forward_device(const float* input, float* output, std::size_t rows,
                                   const CacheRow* metadata, std::size_t longest) const {
-    cuda_ops::DeviceBuffer<float> q(rows * query_width), k(rows * kv_width), v(rows * kv_width);
-    cuda_ops::DeviceBuffer<float> context(rows * query_width);
+    cuda_ops::DeviceBuffer<float> q(rows * query_width), context(rows * query_width);
     if (rows <= 16) {
         tensor_ops::project_decode_qkv(input, rows, q_proj_.target(q.get()),
-                                       k_proj_.target(k.get()), v_proj_.target(v.get()));
+                                       k_proj_.target(nullptr), v_proj_.target(nullptr), metadata);
     } else {
+        cuda_ops::DeviceBuffer<float> k(rows * kv_width), v(rows * kv_width);
         tensor_ops::project_prefill_qkv(input, rows, q_proj_.prefill_target(q.get()),
                                         k_proj_.prefill_target(k.get()), v_proj_.prefill_target(v.get()));
+        rotate_and_append<<<dim3(rows, mc26::NUM_ATTENTION_HEADS + mc26::NUM_KV_HEADS), mc26::HEAD_DIM / 2,0,cuda_ops::forward_stream()>>>(
+            q.get(), k.get(), v.get(), metadata);
     }
-    rotate_and_append<<<dim3(rows, mc26::NUM_ATTENTION_HEADS + mc26::NUM_KV_HEADS), mc26::HEAD_DIM / 2,0,cuda_ops::forward_stream()>>>(
-        q.get(), k.get(), v.get(), metadata);
     attend_device(q.get(),nullptr,nullptr,context.get(),0,metadata,rows,longest);
     o_proj_.forward_device(context.get(), output, rows);
 }
