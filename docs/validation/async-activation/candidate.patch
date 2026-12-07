@@ -1,0 +1,63 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -698,6 +698,28 @@
+         : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+ }
+
++// Four warps fetch two row tiles and their high/residual halves once per CTA.
++struct PrefillActivationStage {
++    uint4 rows[2][4][64];
++};
++
++__device__ __forceinline__ void stage_prefill_activations(PrefillActivationStage& stage,
++        const uint4* input, int first_m, int mt, int kt, int start, int end) {
++    const int row = threadIdx.x / 64;
++    const int fragment = threadIdx.x % 64;
++    const int tile = min(first_m + row, mt - 1);
++    const uint4* src = input + (tile * kt + start) * 64 + fragment;
++    #pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        if (start + j < end) {
++            const unsigned dst = __cvta_generic_to_shared(&stage.rows[row][j][fragment]);
++            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
++                         "r"(dst), "l"(src + j * 64) : "memory");
++        }
++    }
++    asm volatile("cp.async.commit_group;" ::: "memory");
++}
++
+ // Each warp reuses its activations across two adjacent output tiles. For large
+ // prefills, also reuse each weight fragment across two adjacent token tiles.
+ template<int row_tiles, bool pair_kv = false>
+@@ -713,10 +735,22 @@
+     const int tile_n = block_n*8 + (threadIdx.x/32)*2;
+     const int lane = threadIdx.x % 32;
+     const int first = blockIdx.z * kt / gridDim.z, end = (blockIdx.z+1) * kt / gridDim.z;
++    __shared__ PrefillActivationStage stages[2];
++    if constexpr (row_tiles == 2)
++        stage_prefill_activations(stages[0], input, first_m, mt, kt, first, end);
+     float total[row_tiles][2][8]{};
+     for (int chunk = first; chunk < end; chunk += 8) {
+         float high[row_tiles][2][8]{}, low[row_tiles][2][8]{};
+         for (int k = chunk; k < min(chunk+8,end); ++k) {
++            const int stage = ((k-first)/4) % 2, slot = (k-first) % 4;
++            if constexpr (row_tiles == 2) {
++                if (slot == 0) {
++                    asm volatile("cp.async.wait_group 0;" ::: "memory");
++                    __syncthreads();
++                    if (k + 4 < end)
++                        stage_prefill_activations(stages[stage ^ 1], input, first_m, mt, kt, k+4, end);
++                }
++            }
+             uint4 weights[2];
+             #pragma unroll
+             for (int n = 0; n < 2; ++n)
+@@ -726,6 +760,8 @@
+                 // Duplicate the last read for an unpaired tile. Only valid tiles are stored.
+                 const int tile_m = min(first_m+m, mt-1);
+                 const uint4* fragments = input + (tile_m*kt + k)*64 + lane;
++                if constexpr (row_tiles == 2)
++                    fragments = &stages[stage].rows[m][slot][lane];
+                 const uint4 a = fragments[0], residual = fragments[32];
+                 #pragma unroll
+                 for (int n = 0; n < 2; ++n) {
