@@ -21,10 +21,10 @@ The width-specific L2 follow-up was chosen after fixed job 142703. Giving every 
 
 The three expert candidates passed the MoE, cached-decoder and packed-decoder CPU comparisons in job 142688. The width-specific L2 version passed the same three groups in job 142722. Prefill passed linear, attention and both decoder groups. Each expert fixed comparison tested widths 1, 4, 16 and 24 with two routing distributions at width 16. All fixed expert output bytes matched. All 54 prefill output hashes matched at layers 0, 15 and 31 over nine widths. The matched counter captures used Nsight Compute base clock control. CUDA event timings used unprofiled ABBA runs; clocks and route distribution affect comparisons across fixtures. [Fixed timings](fixed.tsv) · [Counter observations](counters.tsv)
 
-- **Down input.** Down needed 4.407 sectors per global load request versus 4.788, and ran in 59.072 versus 61.952 µs in the matched counter capture. At 16 rows and 12 active experts (the mean full-width count in an [earlier online route trace](../../expert-traffic.md)), the entire chain fell from 154.055 to 151.214 µs. The same 16 rows on two experts changed from 87.629 to 87.734 µs.
+- **Down input.** Down needed 4.407 sectors per global load request versus 4.788, and ran in 59.072 versus 61.952 µs in the matched counter capture. At 16 rows and 12 active experts (the mean full-width count in an [earlier online route trace](../../expert-traffic.md)), the entire chain fell from 154.055 to 151.214 µs. The same 16 rows on two experts changed from 87.629 to 87.734 µs. Repeating the 12-expert saving for all 32 layers would save 0.091 ms per full-width forward. It is an extrapolation from one layer and route.
 - **Down output.** Direct routed-slot stores changed the same 12-expert chain from 154.137 to 153.933 µs. Down itself took 61.184 versus 61.024 µs. Its output layout affects only a short combine kernel and has little leverage in this sample.
 - **Gate/up L2.** Gate/up read 68.95 versus 69.00 MB and wrote 0.98 versus 2.78 MB of DRAM traffic during the capture. A difference in writeback timing does not establish a reduction over the whole workload. Fixed full-width service became 2.449 µs slower for 12 experts and 4.323 µs faster for two.
-- **Prefill pipeline.** At width 241 Q/K/V fell from 262.704 to 259.179 µs and O from 168.603 to 166.262 µs. At width 281 these changes reversed to +2.934 and +2.070 µs. The sampled 241-row Q still used 124 registers/thread and roughly 28% occupancy in both arms. [All widths](fixed.tsv)
+- **Prefill pipeline.** At width 241 Q/K/V fell from 262.704 to 259.179 µs and O from 168.603 to 166.262 µs. At width 281 these changes reversed to +2.934 and +2.070 µs. Repeating the two width-241 service savings for 32 layers gives 0.188 ms per prefill batch before queue effects. The sampled 241-row Q still used 124 registers/thread and roughly 28% occupancy in both arms. [All widths](fixed.tsv)
 
 ## Unprofiled evaluator
 
@@ -41,7 +41,24 @@ Each pair shares a seed, binary hash per arm and two exclusive nodes, with 1,024
 
 All screen arms passed every request. The conditional hint reproduced the one- and four-row fixture gains (−1.487 and −1.076 µs), but lost both direct evaluator comparisons against the unconditional narrow hint. Direct slot stores also lacked an online gain or a material fixed full-width benefit.
 
-The two screens gave opposite mean deltas for the unconditional cache hint. Down input reduced fixed service but its first six confirmation pairs depended on pass. A fresh five-seed comparison of both against the same control was therefore planned before those new scores were available. Retain every valid run when interpreting server variance.
+The two screens gave opposite mean deltas for the unconditional cache hint. Down input reduced fixed service, while its first six confirmation pairs depended on pass. These findings motivated a second five-seed crossover for the hint and down input. Job 142762 reached the allocation time limit before the control finished. Its two completed candidates are listed for audit and excluded from paired means. Fresh same-node pairs 142769 and 142774 recovered both comparisons. All complete pairs, including the 115.436 ms prefill run in job 142756, enter the mean.
+
+| Five-seed confirmation, two passes | Paired control, ms | Candidate, ms | Change, ms | Faster pairs | Mismatches per arm |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Down input | 96.102 | 95.996 | −0.107 | 5/10 | 0/10,240 |
+| Prefill pipeline | 96.630 | 98.899 | +2.269 | 3/10 | 0/10,240 |
+
+Down input changed E2E by +0.610 and −0.823 ms in the two balanced passes. Prefill still lost by 0.529 ms on the other nine pairs when the slowest candidate observation is removed as a sensitivity check. Keep the two-stage prefill pipeline. [Five-seed A/B observations, in run order](confirm.tsv)
+
+Job 142795 on seed 1352393831 produced one request-token mismatch at index 400, position zero (306 versus 450), independently in down-input and unconditional L2 candidates. Their weighted/penalty-adjusted E2E were 97.043/98.013 and 98.702/99.689 ms, respectively. The paired control passed all requests. The same first-token error occurred on earlier unmodified release runs; the online cause remains unresolved. Both candidates passed their fixed-route byte checks. [Historical replay evidence](../dec7-trace/README.md)
+
+The second set of ten matched down-input pairs changed weighted E2E from 98.059 to 98.611 ms and grading E2E to 98.708 ms. Pooling both full five-seed crossovers gives **97.081 → 97.303 ms weighted**, **97.081 → 97.352 ms grading**, 12/20 grading wins and 1/20,480 mismatches versus zero. Job 142833 (seed 73) took 121.237 ms against 98.615 ms. Removing only that pair would give a 0.905 ms grading gain on the remaining 19; the source of the slow run was unmeasured. Keep the original down layout. [Second crossover](l2-confirm.tsv)
+
+In the cache-hint confirmation the control averaged 98.059 ms, the hint 97.221 ms weighted and 97.320 ms grading. It won 5/10 pairs; the paired median grading difference was −0.033 ms. Two slow controls, jobs 142804 and 142841 (103.687 and 103.941 ms, rounded), accounted for most of the mean. All ten pairs enter the primary result. For the deployment decision, repeat those two seeds (73 and 1834304344) with only control and unconditional L2 in both orders. Require an additional grading gain with at least three wins across the four sensitivity pairs and no additional mismatches in that audit. Otherwise retain the release. [Matched cache-hint confirmation](l2-confirm.tsv)
+
+### Release decision
+
+**Keep the inference code deployed at `f9dd0ba`.** In the four predeclared two-arm repeats, the L2 hint changed weighted E2E from **100.431 to 103.950 ms** and grading E2E by **+3.519 ms**, with 1/4 faster pairs. The control had 0/4,096 mismatches and the hint 0/4,096. The largest loss was 116.565 versus 103.685 ms. Even excluding that pair, the other three averaged a 0.399 ms loss. The retest did not meet the adoption condition. These two seeds test sensitivity to unusually slow controls; the preceding five-seed result remains the estimate for that broader seed set. The four other variants also lacked a repeatable scoring advantage. All candidate patches and sources of architectural guidance are indexed above. [Two-seed sensitivity audit](audit.tsv)
 
 ## Reproduction
 
