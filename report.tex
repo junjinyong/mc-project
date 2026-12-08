@@ -7,10 +7,11 @@
 % The only required image is figure/1.png, relative to this file.
 % Capture the output of the following commands together in ONE terminal screenshot.
 % Run them from the repository root. They display saved evaluator logs; no GPU job is needed.
+% pattern='^(Validation: PASSED|Weighted E2E latency:|Grading E2E latency:|Mismatched requests:)'
 % echo 'Before: 40857b3 | seed 42 | 8 GPUs | 1024 requests | caps 16/16'
-% rg --no-heading --no-filename '^(Validation: PASSED|Weighted E2E latency:|Grading E2E latency:|Mismatched requests:)' obj/benchmarks/runs/batch16-40857b3-ntgjj60k/evaluator.log
+% grep -E "$pattern" obj/benchmarks/runs/batch16-40857b3-ntgjj60k/evaluator.log
 % echo 'After: f9dd0ba | seed 42 | 8 GPUs | 1024 requests | caps 16/16'
-% rg --no-heading --no-filename '^(Validation: PASSED|Weighted E2E latency:|Grading E2E latency:|Mismatched requests:)' obj/validation/roofline/production-42.log
+% grep -E "$pattern" obj/validation/roofline/production-42.log
 
 \documentclass[a4paper, 12pt]{article}
 \usepackage[margin=1in]{geometry}
