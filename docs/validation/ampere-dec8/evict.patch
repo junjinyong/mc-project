@@ -1,0 +1,48 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -899,15 +899,32 @@
+     return ((code&0x80008000u) | ((code>>1)&0x3ff83ff8u)) + base;
+ }
+ 
+-template<bool stream_weights = false>
++__device__ __forceinline__ unsigned load_stream_word(const unsigned* ptr, unsigned long long policy) {
++    unsigned word;
++    asm("ld.global.cg.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(word) : "l"(ptr), "l"(policy));
++    return word;
++}
++
++template<bool stream_weights = false, bool evict_first = false>
+ __device__ __forceinline__ uint4 expert_fragment(const ExpertWeightView& view, int tile, int lane) {
+     const unsigned* data = static_cast<const unsigned*>(view.data) + tile*128;
+     const uint2* pair = reinterpret_cast<const uint2*>(data) + lane;
+-    const uint2 xy = stream_weights ? __ldcg(pair) : *pair;
+-    const unsigned z = stream_weights ? __ldcg(data + 64 + lane) : data[64 + lane];
++    uint2 xy;
++    unsigned z;
++    unsigned long long policy = 0;
++    if constexpr (evict_first) {
++        asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
++        asm("ld.global.cg.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;"
++            : "=r"(xy.x), "=r"(xy.y) : "l"(pair), "l"(policy));
++        z = load_stream_word(data + 64 + lane, policy);
++    } else {
++        xy = stream_weights ? __ldcg(pair) : *pair;
++        z = stream_weights ? __ldcg(data + 64 + lane) : data[64 + lane];
++    }
+     const unsigned base = view.base[tile];
+     if (base==0xffff) {
+-        const unsigned w = stream_weights ? __ldcg(data + 96 + lane) : data[96 + lane];
++        const unsigned w = evict_first ? load_stream_word(data + 96 + lane, policy)
++                                       : stream_weights ? __ldcg(data + 96 + lane) : data[96 + lane];
+         return make_uint4(xy.x,xy.y,z,w);
+     }
+     constexpr unsigned mask = 0x000f000fu;
+@@ -940,7 +957,7 @@
+     for (int chunk=first; chunk<end; chunk+=8) {
+         float high[8]{}, low[8]{};
+         for (int k=chunk; k<min(chunk+8,end); ++k) {
+-            const uint4 b = expert_fragment<masked>(view,weight_offset+k,lane);
++            const uint4 b = expert_fragment<masked,gate_up && masked>(view,weight_offset+k,lane);
+             const uint4* x = input+(m*kt+k)*64+lane;
+             uint4 a, residual;
+             if constexpr (gate_up && masked) {

@@ -1,0 +1,72 @@
+# Ampere memory and pipeline experiments
+
+The control is inference revision `f9dd0ba` (scorer label `rf-rowpack`). The existing [release Systems trace](../roofline/windows.tsv) places expert gate/up at 2.76–2.81 ms and down at 1.65–1.70 ms per full-width decoder forward. Its combine kernel takes 0.073–0.074 ms across 32 layers. Fresh Nsight Compute job 142663 sampled gate/up, down and 241-row prefill Q on the control. At profiler-controlled clocks, down used 604 GB/s, with long-scoreboard stalls on 67.66% of active warp cycles, gate/up read 69.01 MB per sampled launch, and prefill Q had 0.21 eligible warps per scheduler and 124 registers per thread.
+
+## Ideas and decision rule
+
+The external reading supplied review questions about warp addresses, alignment, reuse distance, staging depth and resident warps. All CUDA changes were written against the course implementation. The Ampere and PTX references supplied the supported instruction semantics. [Global memory access](https://github.com/tensormux/kernel-skills/blob/master/skills/cuda/optimize-global-memory-access/SKILL.md) · [Launch configuration](https://github.com/tensormux/kernel-skills/blob/master/skills/cuda/choose-launch-configuration/SKILL.md) · [Shared tiling](https://github.com/tensormux/kernel-skills/blob/master/skills/cuda/optimize-shared-memory-tiling/SKILL.md) · [NVIDIA Ampere tuning guide](https://docs.nvidia.com/cuda/ampere-tuning-guide/index.html) · [PTX ISA](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html)
+
+| Candidate | Hypothesis that can be tested |
+| --- | --- |
+| Down input | Pack live intermediate rows in the native gate/up row layout. A single aligned vector load per live half-row should reduce global load requests during down. Test the entire expert chain to include the producer cost. |
+| Down output | Store each valid down result directly in its routed slot in token-major order. The two rows consumed by residual combination then have contiguous columns and no tile-index calculation. Extra scatter and slot lookups in the producer may outweigh the saving. |
+| Gate/up L2 | Give the streaming packed gate/up weight payload Ampere's L2 evict-first hint. Reusable activation and metadata lines can retain normal priority. Test whether the cache preference reduces traffic or duration. |
+| Wide prefill | Stage two future groups of activations with three shared-memory buffers and wait only for the group about to be consumed. It may hide copy latency at the cost of 8 KiB more shared memory per CTA. Compare complete Q/K/V and O across burst shapes. |
+
+Use CPU fixtures and fixed GPU outputs before scoring. Screen each complete implementation with seeds 42 and 73 on eight GPUs using 1,024 requests, caps 16/16, FIFO and warm-up off. Advance candidates supported by fixed evidence and/or replicated scorer improvement to five seeds in two orders. Deploy only after a paired E2E gain and acceptable correctness. Always compare against a control in the same allocation.
+
+The width-specific L2 follow-up was chosen after fixed job 142703. Giving every narrow gate/up payload evict-first improved the whole expert chain by 1.741 µs at one row and 0.944 µs at four rows, but cost 2.449 µs at 16 rows with 12 experts. Test a fifth candidate, `tiny`, applying the hint only at widths 1–4. Dispatch by the actual row count known at launch. An unprofiled scorer gain must survive comparisons against both the unchanged control and the width-independent hint.
+
+## Measured mechanisms
+
+The three expert candidates passed the MoE, cached-decoder and packed-decoder CPU comparisons in job 142688. The width-specific L2 version passed the same three groups in job 142722. Prefill passed linear, attention and both decoder groups. Each expert fixed comparison tested widths 1, 4, 16 and 24 with two routing distributions at width 16. All fixed expert output bytes matched. All 54 prefill output hashes matched at layers 0, 15 and 31 over nine widths. The matched counter captures used Nsight Compute base clock control. CUDA event timings used unprofiled ABBA runs; clocks and route distribution affect comparisons across fixtures. [Fixed timings](fixed.tsv) · [Counter observations](counters.tsv)
+
+- **Down input.** Down needed 4.407 sectors per global load request versus 4.788, and ran in 59.072 versus 61.952 µs in the matched counter capture. At 16 rows and 12 active experts (the mean full-width count in an [earlier online route trace](../../expert-traffic.md)), the entire chain fell from 154.055 to 151.214 µs. The same 16 rows on two experts changed from 87.629 to 87.734 µs.
+- **Down output.** Direct routed-slot stores changed the same 12-expert chain from 154.137 to 153.933 µs. Down itself took 61.184 versus 61.024 µs. Its output layout affects only a short combine kernel and has little leverage in this sample.
+- **Gate/up L2.** Gate/up read 68.95 versus 69.00 MB and wrote 0.98 versus 2.78 MB of DRAM traffic during the capture. A difference in writeback timing does not establish a reduction over the whole workload. Fixed full-width service became 2.449 µs slower for 12 experts and 4.323 µs faster for two.
+- **Prefill pipeline.** At width 241 Q/K/V fell from 262.704 to 259.179 µs and O from 168.603 to 166.262 µs. At width 281 these changes reversed to +2.934 and +2.070 µs. The sampled 241-row Q still used 124 registers/thread and roughly 28% occupancy in both arms. [All widths](fixed.tsv)
+
+## Unprofiled evaluator
+
+Each pair shares a seed, binary hash per arm and two exclusive nodes, with 1,024 requests, eight GPUs, 16/16 caps, FIFO and warm-up off. A negative delta favors the candidate. Seeds 42 and 73 used opposite orders. [Initial screen](screen.tsv) · [Width-specific L2 screen](conditional.tsv)
+
+| Candidate | Paired control, ms | Candidate, ms | Change, ms | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Down input | 96.388 | 97.380 | +0.993 | 1/2 |
+| Down output | 96.388 | 96.721 | +0.333 | 1/2 |
+| Gate/up L2, first screen | 97.521 | 98.586 | +1.065 | 1/2 |
+| Prefill pipeline | 97.521 | 95.692 | −1.829 | 2/2 |
+| Gate/up L2, repeated control comparison | 96.428 | 94.805 | −1.623 | 2/2 |
+| Gate/up L2 at widths 1–4 | 96.428 | 97.037 | +0.609 | 1/2 |
+
+All screen arms passed every request. The conditional hint reproduced the one- and four-row fixture gains (−1.487 and −1.076 µs), but lost both direct evaluator comparisons against the unconditional narrow hint. Direct slot stores also lacked an online gain or a material fixed full-width benefit.
+
+The two screens gave opposite mean deltas for the unconditional cache hint. Down input reduced fixed service but its first six confirmation pairs depended on pass. A fresh five-seed comparison of both against the same control was therefore planned before those new scores were available. Retain every valid run when interpreting server variance.
+
+## Reproduction
+
+From the repository root export the control from `f9dd0ba` and each independent patch as shown below. Snapshot names also identify the executables in the evaluator logs.
+
+```bash
+out=obj/validation/ampere-dec8
+for name in control downrow slots evict stages tiny; do
+    mkdir -p "$out/$name"
+    git archive f9dd0ba Makefile run.sh src include | tar -x -C "$out/$name"
+    if [[ $name == control ]]; then
+        label=rf-rowpack
+        profile=rowpack
+    else
+        git apply --directory="$out/$name" "docs/validation/ampere-dec8/$name.patch"
+        label=a86-$name
+        profile=$label
+    fi
+    mkdir -p obj/validation/{round-four,roofline}
+    # In a fresh experiment tree, point both runners at the same frozen build.
+    ln -s "../ampere-dec8/$name" "obj/validation/round-four/$label"
+    ln -s "../ampere-dec8/$name" "obj/validation/roofline/$profile"
+done
+```
+
+Build with `make -C "$out/$name" -j4` on a compute node. Run [operator-checks.sh](../round-three/operator-checks.sh) with the snapshot directory and groups `moe cached_decoder packed_decoder` for expert changes, or `linear attention cached_decoder packed_decoder` for prefill. In a single-GPU allocation run `bash docs/validation/ampere-dec8/fixed.sh NAME`. It captures matched Nsight Compute counters, then compares unprofiled ABBA timings and output bytes or hashes. [Fixed results extractor](fixed-results.py) · [Nsight counter extractor](../roofline/metrics.py)
+
+Check both queues and repeat each score on two exclusive four-GPU nodes. For example, submit `sbatch -p mc -N2 --ntasks-per-node=4 --gres=gpu:4 --exclusive -t 2:00 docs/validation/round-four/evaluate.sh 42/rf-rowpack 42/a86-downrow 42/a86-slots`. Reverse the arm order on the next seed. Pass the job IDs to `python3 docs/validation/follow3/results.py scores`, then pass its TSV to `python3 docs/validation/roofline/results.py scores --control rf-rowpack FILE.tsv`.

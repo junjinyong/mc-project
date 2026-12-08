@@ -1,0 +1,68 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -962,14 +962,30 @@
+         #pragma unroll
+         for (int i=0; i<8; ++i) total[i] += high[i]+low[i];
+     }
+-    float* out = partial+((blockIdx.z*capacity+m)*nt+n)*256+(lane/4)*16+(lane%4)*2;
+-    #pragma unroll
+-    for (int half=0; half<2; ++half) {
+-        const float* v=total+half*4;
+-        if (!masked || lane/4 < live)
+-            *reinterpret_cast<float2*>(out+half*8) = make_float2(v[0],v[1]);
+-        if (!masked || lane/4+8 < live)
+-            *reinterpret_cast<float2*>(out+half*8+128) = make_float2(v[2],v[3]);
++    if constexpr (!gate_up && masked) {
++        #pragma unroll
++        for (int r = 0; r < 2; ++r) {
++            const int row = lane/4 + 8*r;
++            if (row < live) {
++                const int slot = jobs[m].slot[row];
++                float* dst = partial + (slot*nt+n)*16 + (lane%4)*2;
++                #pragma unroll
++                for (int half = 0; half < 2; ++half) {
++                    const float* v = total+half*4+r*2;
++                    *reinterpret_cast<float2*>(dst+half*8) = make_float2(v[0],v[1]);
++                }
++            }
++        }
++    } else {
++        float* out = partial+((blockIdx.z*capacity+m)*nt+n)*256+(lane/4)*16+(lane%4)*2;
++        #pragma unroll
++        for (int half=0; half<2; ++half) {
++            const float* v=total+half*4;
++            if (!masked || lane/4 < live)
++                *reinterpret_cast<float2*>(out+half*8) = make_float2(v[0],v[1]);
++            if (!masked || lane/4+8 < live)
++                *reinterpret_cast<float2*>(out+half*8+128) = make_float2(v[2],v[3]);
++        }
+     }
+ }
+ 
+@@ -1497,6 +1513,7 @@
+ }
+ 
+ // Routing records where each choice landed. Finish both expert rows directly at the token.
++template<bool token_major>
+ __global__ void combine_down(const ExpertTile* jobs, const PackedExperts* weights, const int* packed_rows,
+                              const float* partial, float* output, int elements, bool residual) {
+     constexpr int width = mc26::HIDDEN_SIZE;
+@@ -1508,7 +1525,8 @@
+     for (int choice = 0; choice < 2; ++choice) {
+         const int packed = packed_rows[2*token + choice];
+         const int tile = packed/16, row = packed%16;
+-        const int offset = tile*16*width + (col/16)*256 + row*16 + col%16;
++        const int offset = token_major ? (2*token+choice)*width + col
++                                       : tile*16*width + (col/16)*256 + row*16 + col%16;
+         value[choice] = partial[offset] * weights->down[jobs[tile].expert].inverse_scale;
+     }
+     const float sum = 0.5f*value[0] + 0.5f*value[1];
+@@ -1540,7 +1558,7 @@
+         jobs,count,weights,partial.get(),middle.get(),capacity,splits,packed_rows);
+     native_expert<false,masked><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
+         reinterpret_cast<const uint4*>(middle.get()),partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
+-    combine_down<<<(rows*hidden+255)/256,256,0,cuda_ops::forward_stream()>>>(
++    combine_down<masked><<<(rows*hidden+255)/256,256,0,cuda_ops::forward_stream()>>>(
+         jobs,weights,packed_rows,partial.get(),output,rows*hidden,residual);
+     cuda_ops::check(cudaGetLastError(), "tensor core expert projections");
+ }

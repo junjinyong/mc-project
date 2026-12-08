@@ -1,0 +1,36 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -766,20 +766,27 @@
+     const int tile_n = block_n*8 + (threadIdx.x/32)*2;
+     const int lane = threadIdx.x % 32;
+     const int first = blockIdx.z * kt / gridDim.z, end = (blockIdx.z+1) * kt / gridDim.z;
+-    __shared__ PrefillActivationStage stages[2];
+-    if constexpr (row_tiles == 2)
++    __shared__ PrefillActivationStage stages[3];
++    if constexpr (row_tiles == 2) {
+         stage_prefill_activations(stages[0], input, first_m, mt, kt, first, end);
++        if (first+4 < end)
++            stage_prefill_activations(stages[1], input, first_m, mt, kt, first+4, end);
++    }
+     float total[row_tiles][2][8]{};
+     for (int chunk = first; chunk < end; chunk += 8) {
+         float high[row_tiles][2][8]{}, low[row_tiles][2][8]{};
+         for (int k = chunk; k < min(chunk+8,end); ++k) {
+-            const int stage = ((k-first)/4) % 2, slot = (k-first) % 4;
++            const int stage = ((k-first)/4) % 3, slot = (k-first) % 4;
+             if constexpr (row_tiles == 2) {
+                 if (slot == 0) {
+-                    asm volatile("cp.async.wait_group 0;" ::: "memory");
++                    if (k+4 < end) {
++                        asm volatile("cp.async.wait_group 1;" ::: "memory");
++                    } else {
++                        asm volatile("cp.async.wait_group 0;" ::: "memory");
++                    }
+                     __syncthreads();
+-                    if (k + 4 < end)
+-                        stage_prefill_activations(stages[stage ^ 1], input, first_m, mt, kt, k+4, end);
++                    if (k+8 < end)
++                        stage_prefill_activations(stages[(stage+2)%3], input, first_m, mt, kt, k+8, end);
+                 }
+             }
+             uint4 weights[2];

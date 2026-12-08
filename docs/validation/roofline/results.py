@@ -9,6 +9,7 @@ from statistics import mean, median
 parser = argparse.ArgumentParser()
 parser.add_argument("mode", choices=("scores", "fixed"))
 parser.add_argument("paths", type=Path, nargs="+")
+parser.add_argument("--control", default="five-three", help="scorer label for the paired control")
 args = parser.parse_args()
 out = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
 if args.mode == "scores":
@@ -20,7 +21,7 @@ if args.mode == "scores":
                 assert int(row["requests"]) == 1024
                 jobs[row["job"]][row["arm"]] = row
         for arms in jobs.values():
-            base = arms.pop("five-three", None)
+            base = arms.pop(args.control, None)
             if base is None:
                 continue
             for arm, trial in arms.items():
