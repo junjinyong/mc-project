@@ -34,7 +34,7 @@ The respective global-load sectors per warp request were 4.86, 4.79, 8.99, 8.90 
 
 ## Hypotheses and falsifiers
 
-1. [Expert gate/up](gate.patch) gives each warp two adjacent output tiles to reuse one activation load. The K splits remain identical. Fewer activation requests should shorten the fixed expert path if enough CTAs and registers remain available.
+1. [Expert gate/up](gate.patch) gives each warp two adjacent output tiles to reuse one activation load. The K splits remain identical. Fewer activation requests should shorten the fixed expert path if enough CTAs and registers remain available. The [row packing refinement](rowpack.patch) keeps one output per warp and places both compensated components for one live input row in a contiguous 16-byte vector. Its prediction is fewer load requests with the original CTA count.
 2. [Expert down](down.patch) loads two independent compressed weight fragments before consuming either. Fewer long-scoreboard waits should translate into a faster down projection if register pressure permits. A [follow-up](metadata.patch) preloads only eight tile bases across warp lanes and broadcasts them at consumption to avoid holding two full weight fragments live.
 3. [Decode Q/K/V](qkv.patch) streams the compressed weight payload through L2, leaving L1 for reused activations and metadata. A paired complete projection tests whether this cache policy helps.
 4. [Decode O](output.patch) stores split partials in native lane order to remove bank conflicts. Check both store and load conflicts and the complete O projection. The [second layout](swizzle.patch) XORs the column half for rows 2–3 of each four-row group, after the first attempt moved the same conflicts to the reader.
@@ -50,6 +50,7 @@ The initial build and component checks passed in job 142370. The two refined lay
 | Target and revision | Complete operation, µs (control → trial) | Paired Nsight Compute observation |
 | --- | ---: | --- |
 | Gate/up, two N tiles | 155.237 → 176.051 | The register count rose from 54 to 94 per thread. Occupancy fell from 48.84% to 25.44%, bandwidth from 734 to 586 GB/s and target duration rose from 98.592 to 123.296 µs. |
+| Gate/up, live input row vectors | 156.468 → 154.010 | Warp global-load requests fell 1,230,979 → 714,883 and sectors fell 5,980,188 → 3,227,676. Gate/up duration fell 98.592 → 97.024 µs. Registers rose 54 → 64, with occupancy steady near 49%. Job 142460 verified 12 additional layer, width and route combinations byte for byte. |
 | Down, two K fragments | 156.879 → 157.440 | Long-scoreboard share fell 67.48% → 64.33%, while registers rose 54 → 62 and occupancy fell 66.10% → 53.35%. |
 | Down, metadata only | 156.667 → 156.058 | Global load requests fell from 626,885 to 553,157 on the sample (see raw report). Both profiles issued the same number of Tensor instructions. |
 | Q/K/V, bypass L1 | 38.432 → 38.160 | DRAM read volume stayed at 19.62 MB. The single replayed product took 31.936 → 32.384 µs. |
@@ -58,6 +59,8 @@ The initial build and component checks passed in job 142370. The two refined lay
 | Prefill, eight warps | Q/K/V 357.501 → 373.509, O 233.228 → 248.947 | Registers fell 124 → 90 and occupancy rose 27.85% → 31.25%. Read traffic rose 30.47 → 34.37 MB, long-scoreboard share rose 23.28% → 35.16%, and the Q product took 196.736 → 212.096 µs. |
 
 Expert timings cover the complete fixed-route projection chain including both expert products. The prefill event means average six burst widths and three layers. The two O layouts have separate same-GPU controls. The event comparisons use ABBA order without a profiler. The separate counter comparisons used a deterministic request shape and Nsight replay with base clock control. [Event means](fixed.tsv) · [Paired kernel profiles](mechanisms.tsv)
+
+As a scale estimate, multiplying the fixed layer-0 gate/up regression by 32 layers gives +0.666 ms per full-width decode visit. Multiplying the Q/K/V fixed gain by 32 gives only −0.009 ms per such visit. For the six wide prefill shapes, the two projection regressions together imply about +1.02 ms per 32-layer prefill forward. These extrapolations assume comparable layers and exclude changes in waiting, batching and route mix.
 
 The control disassembly contains dense `HMMA.16816.F32` Tensor instructions. Comparing named functions also shows that source edits to shared helpers can change instruction or control words in neighboring kernels. The down candidate changed only masked down, Q/K/V changed only its product, and both O variants changed three dense projection kernels. The prefill variant changed both large Q/O and paired K/V kernels. Whole-system differences belong to the scored binary. [Static instruction comparison, job 142411](compiled.tsv)
 
@@ -68,6 +71,7 @@ The screen pairs used seeds 42 and 73 in opposite orders against the frozen cont
 | Screen candidate | Control → candidate weighted ms | Faster pairs |
 | --- | ---: | ---: |
 | Expert gate/up | 98.525 → 101.703 | 0/2 |
+| Expert gate/up input row refinement | 101.082 → 99.077 | 2/2 |
 | Expert down | 98.897 → 97.688 | 2/2 |
 | Expert down metadata refinement | 99.263 → 99.080 | 1/2 |
 | Decode Q/K/V | 97.293 → 97.523 | 1/2 |
@@ -75,7 +79,9 @@ The screen pairs used seeds 42 and 73 in opposite orders against the frozen cont
 | Decode O XOR refinement | 98.455 → 98.660 | 1/2 |
 | Wide prefill Q/O | 99.673 → 98.302 | 2/2 |
 
-All fourteen completed pairs had zero mismatches. Job 142374 was cancelled before it produced a complete pair and job 142379 supplied the replacement.
+All sixteen completed pairs had zero mismatches. Job 142374 was cancelled before it produced a complete pair and job 142379 supplied the replacement.
+
+The live-row gate/up packing also won both screen seeds and improved the fixed path. Its confirmation compares the release, row packing alone and row packing plus native-order O on the same nodes.
 
 For confirmation, use an independent two-order, five-seed crossover. Judge the paired grading differences including every completed comparable run. Check the direction in both orders, number of wins, median and sensitivity to extreme runs before attributing a release improvement. The seeds are 42, 73, 1352393831, 1491460648 and 1834304344. Keep isolated fixed timings and online estimates separate. [Screen observations](screen.tsv)
 
@@ -85,7 +91,7 @@ Export each arm from revision `9111214` to `obj/validation/roofline/ARM`. Set `R
 
 ```bash
 root=obj/validation/roofline
-for arm in base gate down metadata qkv output swizzle prefill; do
+for arm in base gate rowpack down metadata qkv output swizzle prefill; do
     mkdir -p "$root/$arm"
     git archive 9111214 Makefile run.sh src include | tar -x -C "$root/$arm"
     if [[ $arm != base ]]; then
@@ -95,6 +101,6 @@ done
 export RF_BASE_SNAPSHOT="$PWD/$root/base"
 ```
 
-Build each directory with `make -C "$root/$arm" -j6` on a compute node. Run the affected groups with [operator-checks.sh](../round-three/operator-checks.sh). In fresh single-GPU allocations run `bash docs/validation/roofline/profile.sh base expert qkv output prefill` for the initial profile and `bash docs/validation/roofline/local.sh FAMILY` for matched evidence. Families are `expert`, `dense`, `prefill`, `swizzle` and `metadata`. Use [metrics.py](metrics.py) on exported CSV files and [results.py](results.py) in `fixed` mode on the resulting fixed-output directories.
+Build each directory with `make -C "$root/$arm" -j6` on a compute node. Run the affected groups with [operator-checks.sh](../round-three/operator-checks.sh). In fresh single-GPU allocations run `bash docs/validation/roofline/profile.sh base expert qkv output prefill` for the initial profile and `bash docs/validation/roofline/local.sh FAMILY` for matched evidence. Families are `expert`, `dense`, `prefill`, `swizzle` and `metadata`. Use `rowpack` for the gate/up input-layout refinement. Use [metrics.py](metrics.py) on exported CSV files and [results.py](results.py) in `fixed` mode on the resulting fixed-output directories.
 
 For the unprofiled evaluator, link the built directories under `obj/validation/round-four/` with the scorer labels in the score tables. After checking the partition and personal queues, request two exclusive four-GPU nodes for the [paired runner](../round-four/evaluate.sh). For example, use `sbatch -p mc -N2 --ntasks-per-node=4 --gres=gpu:4 --exclusive -t 2:00 docs/validation/round-four/evaluate.sh 42/five-three 42/rf-down`. Pass job IDs to [the score extractor](../follow3/results.py) in `scores` mode. Then use `python3 docs/validation/roofline/results.py scores FILE.tsv` to group completed pairs by candidate and order. Every seed has 1,024 requests. Profiler wall times are excluded from the scoring files.

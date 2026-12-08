@@ -51,7 +51,7 @@ else:
             for i, path in enumerate((base,candidate)):
                 for line in path.read_text().splitlines():
                     row = line.split()
-                    if arm in ("gate","down","metadata"):
+                    if arm in ("gate","down","metadata","rowpack"):
                         groups["expert chain"][i].append(float(row[-2]))
                     elif arm == "prefill":
                         if int(row[2]) >= 227:

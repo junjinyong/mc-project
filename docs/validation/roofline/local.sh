@@ -7,11 +7,11 @@ mkdir -p "$out"
 export RF_CLOCK=base
 case "$1" in
     expert) names=(gate down); task=(expert expert);;
-    metadata) names=(metadata); task=(expert);;
+    metadata|rowpack) names=("$1"); task=(expert);;
     dense) names=(qkv output); task=(qkv output);;
     swizzle) names=(swizzle); task=(output);;
     prefill) names=(prefill); task=(prefill);;
-    *) echo "Expected expert, dense, prefill, metadata or swizzle" >&2; exit 2;;
+    *) echo "Expected expert, dense, prefill, metadata, rowpack or swizzle" >&2; exit 2;;
 esac
 for i in "${!names[@]}"; do
     arm=${names[i]}
