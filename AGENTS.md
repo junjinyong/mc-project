@@ -41,6 +41,8 @@ Use the repository skill [mc-inference-experiment](.agents/skills/mc-inference-e
 5. Record commands, mismatches, timings and unsuccessful attempts. Check several seeds and the live time limit. [Profiling and course references](docs/inference-experiments.md)
 6. Put the best verified defaults in `run.sh` and reproduce with `./run.sh -v -n 1024`. Submit with `mc-submit` by December 9, 2026 at 08:59:59 AM. There is no grace day.
 
+The user expects grading under the server's best operating conditions. Use the fastest repeatable five-seed baseline as a reference and retain all valid runs. A correct change can be adopted when same-node, same-seed pairs show a clear grading E2E gain, even if absolute timings drift or an occasional pair reverses. If baseline drift or disagreement between pairs is large enough to obscure the gain, repeat the comparison in reversed order before deciding.
+
 ## Handoff
 
 **December 8, 2026.** The deployed MoE input packer converts each token once and writes both selected expert tiles at widths up to 16. Against frozen release `e08b197`, ten fresh pairs across five seeds improved **100.013 → 99.269 ms** weighted E2E (0/10,240 mismatches per arm, eight GPUs, 1,024 requests, caps 16/16, FIFO, warm-up off). Opposite-order five-seed passes saved 0.518 and 0.971 ms. The normal seed-42 launch passed at **97.924 ms**, 0/1,024. Across all 30 pairs packing saved 1.226 ms on average and won 22. [Recheck and release](docs/validation/follow3/recheck.md) · [Fresh scores](docs/validation/follow3/recheck.tsv)
