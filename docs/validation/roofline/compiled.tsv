@@ -1,0 +1,8 @@
+candidate	changed_named_functions
+gate	native_expert<0,0>; native_expert<0,1>; native_expert<1,0>; native_expert<1,1>
+down	native_expert<0,1>
+metadata	native_expert<0,0>; native_expert<0,1>; native_expert<1,0>; fused_decode_output; packed_decode_projection
+qkv	decode_qkv_product
+output	decode_qkv_product; fused_decode_output; packed_decode_projection
+swizzle	decode_qkv_product; fused_decode_output; packed_decode_projection
+prefill	prefill_qo_projection<2,0>; prefill_qo_projection<2,1>

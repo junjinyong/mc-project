@@ -45,6 +45,8 @@ The user expects grading under the server's best operating conditions. Use the f
 
 ## Handoff
 
+**December 8 kernel investigation.** On release `9111214`, four high-cost decode projections sat below the DRAM roofline and a 241-row prefill Q reached 59.0 of 71 dense FP16/FP32 Tensor TFLOP/s. Five independent source changes passed component checks and were screened on eight GPUs. Down, O and wide prefill advanced to five-seed confirmation. [Roofline, fixed inputs and official screens](docs/validation/roofline/README.md)
+
 **December 8, 2026.** The deployed release activates only the two routed expert slots per token at narrow widths, bypasses L1 for their expert weight payloads and uses warp-native packing for narrow dense inputs. Against `2d7eee6`, ten matched comparisons over five seeds improved **101.754 → 98.027 ms** weighted E2E and **101.853 → 98.027 ms** grading E2E (1 → 0 mismatches per 10,240, eight GPUs, 1,024 requests, caps 16/16, FIFO, warm-up off). Omitting one 123.101 ms control observation leaves a 1.342 ms weighted gain. Activation alone averaged 99.112 ms. Keep the existing router and attention-value path. The normal seed-42 launch passed at 99.931 ms. [Five candidates, fixed checks, counters and adoption](docs/validation/five-dec8/README.md) · [Confirmation scores](docs/validation/five-dec8/confirm.tsv)
 
 Retain the grouped vocabulary head. After FIFO, intra-batch sharing could remove only 12/2,366 activation row tiles in two traces. The initial 20-pair packing study missed its adoption condition. [Earlier hypotheses and measurements](docs/validation/follow3/README.md)

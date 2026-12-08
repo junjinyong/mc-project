@@ -1,0 +1,48 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -900,12 +900,11 @@
+ }
+ 
+ template<bool stream_weights = false>
+-__device__ __forceinline__ uint4 expert_fragment(const ExpertWeightView& view, int tile, int lane) {
++__device__ __forceinline__ uint4 expert_fragment(const ExpertWeightView& view, int tile, int lane, unsigned base) {
+     const unsigned* data = static_cast<const unsigned*>(view.data) + tile*128;
+     const uint2* pair = reinterpret_cast<const uint2*>(data) + lane;
+     const uint2 xy = stream_weights ? __ldcg(pair) : *pair;
+     const unsigned z = stream_weights ? __ldcg(data + 64 + lane) : data[64 + lane];
+-    const unsigned base = view.base[tile];
+     if (base==0xffff) {
+         const unsigned w = stream_weights ? __ldcg(data + 96 + lane) : data[96 + lane];
+         return make_uint4(xy.x,xy.y,z,w);
+@@ -917,6 +916,11 @@
+                       expand_expert_pair(z,pair_base),expand_expert_pair(w,pair_base));
+ }
+ 
++template<bool stream_weights = false>
++__device__ __forceinline__ uint4 expert_fragment(const ExpertWeightView& view, int tile, int lane) {
++    return expert_fragment<stream_weights>(view, tile, lane, view.base[tile]);
++}
++
+ // In the native A fragment, x/z belong to this lane's low row and y/w
+ // belong to the row eight places above it. All lanes still execute MMA.
+ __device__ __forceinline__ uint4 read_live_fragment(const uint4* x, int low_row, int live) {
+@@ -939,8 +943,18 @@
+     float total[8]{};
+     for (int chunk=first; chunk<end; chunk+=8) {
+         float high[8]{}, low[8]{};
++        unsigned lane_base = 0;
++        if constexpr (!gate_up && masked) {
++            if (lane < min(8,end-chunk)) lane_base = view.base[weight_offset+chunk+lane];
++        }
+         for (int k=chunk; k<min(chunk+8,end); ++k) {
+-            const uint4 b = expert_fragment<masked>(view,weight_offset+k,lane);
++            uint4 b;
++            if constexpr (!gate_up && masked) {
++                const unsigned base = __shfl_sync(0xffffffff, lane_base, k-chunk);
++                b = expert_fragment<true>(view,weight_offset+k,lane,base);
++            } else {
++                b = expert_fragment<masked>(view,weight_offset+k,lane);
++            }
+             const uint4* x = input+(m*kt+k)*64+lane;
+             const uint4 a = masked ? read_live_fragment(x,lane/4,live) : x[0];
+             const uint4 residual = masked ? read_live_fragment(x+32,lane/4,live) : x[32];

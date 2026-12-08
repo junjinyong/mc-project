@@ -1,0 +1,74 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -930,36 +930,46 @@
+                               const ExpertTile* jobs, const int* count, const PackedExperts* weights) {
+     const int m = blockIdx.y;
+     if (m >= *count) return;
+-    const int n = blockIdx.x*4 + threadIdx.x/32, lane=threadIdx.x%32;
++    constexpr int tiles = gate_up && masked ? 2 : 1;
++    const int n = (blockIdx.x*4 + threadIdx.x/32)*tiles, lane=threadIdx.x%32;
+     const int e = jobs[m].expert;
+     const ExpertWeightView view = gate_up ? (n<nt/2 ? weights->gate[e] : weights->up[e]) : weights->down[e];
+     const int live = masked ? jobs[m].count : 16;
+     const int weight_offset = (gate_up ? n%(nt/2) : n)*kt;
+     const int first = blockIdx.z*kt/gridDim.z, end = (blockIdx.z+1)*kt/gridDim.z;
+-    float total[8]{};
++    float total[tiles][8]{};
+     for (int chunk=first; chunk<end; chunk+=8) {
+-        float high[8]{}, low[8]{};
++        float high[tiles][8]{}, low[tiles][8]{};
+         for (int k=chunk; k<min(chunk+8,end); ++k) {
+-            const uint4 b = expert_fragment<masked>(view,weight_offset+k,lane);
+             const uint4* x = input+(m*kt+k)*64+lane;
+             const uint4 a = masked ? read_live_fragment(x,lane/4,live) : x[0];
+             const uint4 residual = masked ? read_live_fragment(x+32,lane/4,live) : x[32];
+-            mma_16x8(high,a,b.x,b.y);
+-            mma_16x8(high+4,a,b.z,b.w);
+-            mma_16x8(low,residual,b.x,b.y);
+-            mma_16x8(low+4,residual,b.z,b.w);
++            #pragma unroll
++            for (int t=0; t<tiles; ++t) {
++                const uint4 b = expert_fragment<masked>(view,weight_offset+t*kt+k,lane);
++                mma_16x8(high[t],a,b.x,b.y);
++                mma_16x8(high[t]+4,a,b.z,b.w);
++                mma_16x8(low[t],residual,b.x,b.y);
++                mma_16x8(low[t]+4,residual,b.z,b.w);
++            }
+         }
+         #pragma unroll
+-        for (int i=0; i<8; ++i) total[i] += high[i]+low[i];
++        for (int t=0; t<tiles; ++t) {
++            #pragma unroll
++            for (int i=0; i<8; ++i) total[t][i] += high[t][i]+low[t][i];
++        }
+     }
+-    float* out = partial+((blockIdx.z*capacity+m)*nt+n)*256+(lane/4)*16+(lane%4)*2;
+     #pragma unroll
+-    for (int half=0; half<2; ++half) {
+-        const float* v=total+half*4;
+-        if (!masked || lane/4 < live)
+-            *reinterpret_cast<float2*>(out+half*8) = make_float2(v[0],v[1]);
+-        if (!masked || lane/4+8 < live)
+-            *reinterpret_cast<float2*>(out+half*8+128) = make_float2(v[2],v[3]);
++    for (int t=0; t<tiles; ++t) {
++        float* out = partial+((blockIdx.z*capacity+m)*nt+n+t)*256+(lane/4)*16+(lane%4)*2;
++        #pragma unroll
++        for (int half=0; half<2; ++half) {
++            const float* v=total[t]+half*4;
++            if (!masked || lane/4 < live)
++                *reinterpret_cast<float2*>(out+half*8) = make_float2(v[0],v[1]);
++            if (!masked || lane/4+8 < live)
++                *reinterpret_cast<float2*>(out+half*8+128) = make_float2(v[2],v[3]);
++        }
+     }
+ }
+ 
+@@ -1521,7 +1531,7 @@
+         pack_expert_inputs<false><<<dim3(16*hidden/256,capacity),256,0,cuda_ops::forward_stream()>>>(
+             jobs,count,input,packed.get());
+     }
+-    native_expert<true,masked><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
++    native_expert<true,masked><<<dim3(gate_tiles/(masked ? 8 : 4),capacity,splits),128,0,cuda_ops::forward_stream()>>>(
+         reinterpret_cast<const uint4*>(packed.get()),partial.get(),gate_tiles,hidden/16,capacity,jobs,count,weights);
+     const dim3 activation_grid = masked ? dim3((inner+255)/256,2*rows) : dim3(16*inner/256,capacity);
+     activate_experts<masked><<<activation_grid,256,0,cuda_ops::forward_stream()>>>(

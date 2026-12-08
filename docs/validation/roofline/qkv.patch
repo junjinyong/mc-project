@@ -1,0 +1,28 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -965,6 +965,7 @@
+ 
+ // One 16-row activation tile and one 16-column output tile per warp. Keep
+ // the 8-fragment accumulation groups used by the WMMA projection.
++template<bool stream = false>
+ __device__ void packed_decode_tile(const uint4* input, PackedWeightView weight,
+                                    int tile, int kt, int first, int end, float* partial) {
+     const int lane = threadIdx.x % 32;
+@@ -972,7 +973,7 @@
+     for (int chunk = first; chunk < end; chunk += 8) {
+         float high[8]{}, low[8]{};
+         for (int k = chunk; k < min(chunk+8,end); ++k) {
+-            const uint4 b = expert_fragment(weight,tile*kt+k,lane);
++            const uint4 b = expert_fragment<stream>(weight,tile*kt+k,lane);
+             const uint4 a = input[k*64+lane], residual = input[k*64+lane+32];
+             mma_16x8(high,a,b.x,b.y);
+             mma_16x8(high+4,a,b.z,b.w);
+@@ -1123,7 +1124,7 @@
+     const int tile = 4*(local % (width/64)) + threadIdx.x/32;
+     const auto weight = query ? q.weight : value ? v.weight : k.weight;
+     if (!query) partial += q_partials + (value ? kv_partials : 0);
+-    packed_decode_tile(reinterpret_cast<const uint4*>(input),weight,tile,qkv_kt,
++    packed_decode_tile<true>(reinterpret_cast<const uint4*>(input),weight,tile,qkv_kt,
+                        split*qkv_kt/splits,(split+1)*qkv_kt/splits,partial+split*16*width+tile*256);
+ }
+ 

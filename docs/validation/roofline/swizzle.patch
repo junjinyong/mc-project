@@ -1,0 +1,45 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -965,6 +965,7 @@
+ 
+ // One 16-row activation tile and one 16-column output tile per warp. Keep
+ // the 8-fragment accumulation groups used by the WMMA projection.
++template<bool native_store = false>
+ __device__ void packed_decode_tile(const uint4* input, PackedWeightView weight,
+                                    int tile, int kt, int first, int end, float* partial) {
+     const int lane = threadIdx.x % 32;
+@@ -982,12 +983,15 @@
+         #pragma unroll
+         for (int i = 0; i < 8; ++i) total[i] += high[i]+low[i];
+     }
+-    float* out = partial+(lane/4)*16+(lane%4)*2;
+     #pragma unroll
+     for (int half = 0; half < 2; ++half) {
+         const float* v = total + half*4;
+-        *reinterpret_cast<float2*>(out+half*8) = make_float2(v[0],v[1]);
+-        *reinterpret_cast<float2*>(out+half*8+128) = make_float2(v[2],v[3]);
++        const int row = lane/4;
++        const int col = (lane%4)*2 + half*8;
++        const int pos = row*16 + (native_store ? col ^ ((row & 2)*4) : col);
++        constexpr int row_offset = 128;
++        *reinterpret_cast<float2*>(partial+pos) = make_float2(v[0],v[1]);
++        *reinterpret_cast<float2*>(partial+pos+row_offset) = make_float2(v[2],v[3]);
+     }
+ }
+ 
+@@ -1136,13 +1140,13 @@
+     static_assert(splits == 8 && kt%8 == 0);
+     __shared__ float partial[splits][256];
+     const int split = threadIdx.x/32, tile = blockIdx.x;
+-    packed_decode_tile(input,target.weight,tile,kt,split*kt/splits,(split+1)*kt/splits,partial[split]);
++    packed_decode_tile<true>(input,target.weight,tile,kt,split*kt/splits,(split+1)*kt/splits,partial[split]);
+     __syncthreads();
+     const int row = threadIdx.x/16, col = tile*16 + threadIdx.x%16;
+     if (row >= rows) return;
+     float sum = 0.0f;
+     #pragma unroll
+-    for (int s = 0; s < splits; ++s) sum += partial[s][threadIdx.x];
++    for (int s = 0; s < splits; ++s) sum += partial[s][threadIdx.x ^ ((row & 2)*4)];
+     target.output[row*width+col] = sum*target.weight.inverse_scale + (target.bias ? target.bias[col] : 0.0f);
+ }
+ 

@@ -1,0 +1,47 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -939,15 +939,35 @@
+     float total[8]{};
+     for (int chunk=first; chunk<end; chunk+=8) {
+         float high[8]{}, low[8]{};
+-        for (int k=chunk; k<min(chunk+8,end); ++k) {
+-            const uint4 b = expert_fragment<masked>(view,weight_offset+k,lane);
+-            const uint4* x = input+(m*kt+k)*64+lane;
+-            const uint4 a = masked ? read_live_fragment(x,lane/4,live) : x[0];
+-            const uint4 residual = masked ? read_live_fragment(x+32,lane/4,live) : x[32];
+-            mma_16x8(high,a,b.x,b.y);
+-            mma_16x8(high+4,a,b.z,b.w);
+-            mma_16x8(low,residual,b.x,b.y);
+-            mma_16x8(low+4,residual,b.z,b.w);
++        if constexpr (!gate_up && masked) {
++            for (int k=chunk; k<min(chunk+8,end); k+=2) {
++                const uint4 weights_pair[2] = {
++                    expert_fragment<true>(view,weight_offset+k,lane),
++                    expert_fragment<true>(view,weight_offset+k+1,lane)
++                };
++                #pragma unroll
++                for (int j=0; j<2; ++j) {
++                    const uint4 b = weights_pair[j];
++                    const uint4* x = input+(m*kt+k+j)*64+lane;
++                    const uint4 a = masked ? read_live_fragment(x,lane/4,live) : x[0];
++                    const uint4 residual = masked ? read_live_fragment(x+32,lane/4,live) : x[32];
++                    mma_16x8(high,a,b.x,b.y);
++                    mma_16x8(high+4,a,b.z,b.w);
++                    mma_16x8(low,residual,b.x,b.y);
++                    mma_16x8(low+4,residual,b.z,b.w);
++                }
++            }
++        } else {
++            for (int k=chunk; k<min(chunk+8,end); ++k) {
++                const uint4 b = expert_fragment<masked>(view,weight_offset+k,lane);
++                const uint4* x = input+(m*kt+k)*64+lane;
++                const uint4 a = masked ? read_live_fragment(x,lane/4,live) : x[0];
++                const uint4 residual = masked ? read_live_fragment(x+32,lane/4,live) : x[32];
++                mma_16x8(high,a,b.x,b.y);
++                mma_16x8(high+4,a,b.z,b.w);
++                mma_16x8(low,residual,b.x,b.y);
++                mma_16x8(low+4,residual,b.z,b.w);
++            }
+         }
+         #pragma unroll
+         for (int i=0; i<8; ++i) total[i] += high[i]+low[i];

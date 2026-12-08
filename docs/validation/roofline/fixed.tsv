@@ -1,0 +1,9 @@
+job	arm	operator	base_us	candidate_us	change_us	base_observations	candidate_observations
+142373	down	expert chain	156.879	157.44	0.561	2	2
+142373	gate	expert chain	155.237	176.051	20.814	2	2
+142376	output	o	22.261	22.203	-0.058	2	2
+142376	qkv	qkv	38.432	38.16	-0.272	2	2
+142382	prefill	wide qkv	357.501	373.509	16.007	36	36
+142382	prefill	wide o	233.228	248.947	15.718	36	36
+142382	swizzle	o	25.376	25.408	0.032	2	2
+142395	metadata	expert chain	156.667	156.058	-0.609	2	2

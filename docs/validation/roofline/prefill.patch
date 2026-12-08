@@ -1,0 +1,91 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -756,6 +756,7 @@
+ template<int row_tiles, bool pair_kv = false>
+ __global__ void prefill_qo_projection(const uint4* input, const uint4* weight, float* partial,
+                                      int mt, int nt, int kt, const uint4* value_weight = nullptr) {
++    constexpr int columns = row_tiles == 2 && !pair_kv ? 1 : 2;
+     const int first_m = blockIdx.y * row_tiles;
+     int block_n = blockIdx.x;
+     if (pair_kv && block_n >= nt/8) {
+@@ -763,28 +764,28 @@
+         weight = value_weight;
+         partial += gridDim.z * mt * nt * 256;
+     }
+-    const int tile_n = block_n*8 + (threadIdx.x/32)*2;
++    const int tile_n = block_n*8 + (threadIdx.x/32)*columns;
+     const int lane = threadIdx.x % 32;
+     const int first = blockIdx.z * kt / gridDim.z, end = (blockIdx.z+1) * kt / gridDim.z;
+     __shared__ PrefillActivationStage stages[2];
+     if constexpr (row_tiles == 2)
+-        stage_prefill_activations(stages[0], input, first_m, mt, kt, first, end);
+-    float total[row_tiles][2][8]{};
++        if (threadIdx.x < 128) stage_prefill_activations(stages[0], input, first_m, mt, kt, first, end);
++    float total[row_tiles][columns][8]{};
+     for (int chunk = first; chunk < end; chunk += 8) {
+-        float high[row_tiles][2][8]{}, low[row_tiles][2][8]{};
++        float high[row_tiles][columns][8]{}, low[row_tiles][columns][8]{};
+         for (int k = chunk; k < min(chunk+8,end); ++k) {
+             const int stage = ((k-first)/4) % 2, slot = (k-first) % 4;
+             if constexpr (row_tiles == 2) {
+                 if (slot == 0) {
+                     asm volatile("cp.async.wait_group 0;" ::: "memory");
+                     __syncthreads();
+-                    if (k + 4 < end)
++                    if (threadIdx.x < 128 && k + 4 < end)
+                         stage_prefill_activations(stages[stage ^ 1], input, first_m, mt, kt, k+4, end);
+                 }
+             }
+-            uint4 weights[2];
++            uint4 weights[columns];
+             #pragma unroll
+-            for (int n = 0; n < 2; ++n)
++            for (int n = 0; n < columns; ++n)
+                 weights[n] = weight[((tile_n+n)*kt + k)*32 + lane];
+             #pragma unroll
+             for (int m = 0; m < row_tiles; ++m) {
+@@ -795,7 +796,7 @@
+                     fragments = &stages[stage].rows[m][slot][lane];
+                 const uint4 a = fragments[0], residual = fragments[32];
+                 #pragma unroll
+-                for (int n = 0; n < 2; ++n) {
++                for (int n = 0; n < columns; ++n) {
+                     const uint4 b = weights[n];
+                     mma_16x8(high[m][n], a, b.x, b.y);
+                     mma_16x8(high[m][n]+4, a, b.z, b.w);
+@@ -807,7 +808,7 @@
+         #pragma unroll
+         for (int m = 0; m < row_tiles; ++m) {
+             #pragma unroll
+-            for (int n = 0; n < 2; ++n) {
++            for (int n = 0; n < columns; ++n) {
+                 #pragma unroll
+                 for (int i = 0; i < 8; ++i) total[m][n][i] += high[m][n][i] + low[m][n][i];
+             }
+@@ -818,7 +819,7 @@
+         const int tile_m = first_m + m;
+         if (tile_m >= mt) return;
+         #pragma unroll
+-        for (int n = 0; n < 2; ++n) {
++        for (int n = 0; n < columns; ++n) {
+             float* tile = partial + ((blockIdx.z*mt + tile_m)*nt + tile_n+n)*256;
+             float* out = tile + (lane/4)*16 + (lane%4)*2;
+             #pragma unroll
+@@ -1304,7 +1305,7 @@
+         const auto* packed_input = reinterpret_cast<const uint4*>(input.get());
+         const auto* packed_weight = reinterpret_cast<const uint4*>(storage_->lane_packed.get());
+         if (rows >= 128) {
+-            prefill_qo_projection<2><<<dim3(nt/8,(mt+1)/2,splits),128,0,stream>>>(
++            prefill_qo_projection<2><<<dim3(nt/8,(mt+1)/2,splits),256,0,stream>>>(
+                 packed_input,packed_weight,partial.get(),mt,nt,kt);
+         } else {
+             prefill_qo_projection<1><<<dim3(nt/8,mt,splits),128,0,stream>>>(
+@@ -1360,7 +1361,7 @@
+ void prefill_products(const uint4* input, float* partial, int mt, int qs, int ks,
+                       ProjectionOutput q, ProjectionOutput k, ProjectionOutput v, cudaStream_t stream) {
+     const int row_groups = (mt + row_tiles - 1) / row_tiles;
+-    prefill_qo_projection<row_tiles><<<dim3(q_width/128,row_groups,qs),128,0,stream>>>(
++    prefill_qo_projection<row_tiles><<<dim3(q_width/128,row_groups,qs),(row_tiles==2 ? 256 : 128),0,stream>>>(
+         input, static_cast<const uint4*>(q.weight.data), partial, mt, q_width/16, qkv_kt);
+     prefill_qo_projection<row_tiles,true><<<dim3(2*kv_width/128,row_groups,ks),128,0,stream>>>(
+         input, static_cast<const uint4*>(k.weight.data), partial + qs*mt*16*q_width, mt,
