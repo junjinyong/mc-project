@@ -14,6 +14,8 @@ The first packing comparison favored the new kernel in nine of ten pairs, but th
 
 Both arms scored 0/20,480 mismatches. The median paired change was −1.176 ms over all twenty pairs and −0.210 ms in the independent confirmation. The confirmation missed the prespecified two-order condition. Keep `e08b197` deployed and retain the candidate as an experimental patch. The pooled scorer advantage and the fixed-kernel gain are real observations, while their repeatability at five-seed scale remains uncertain. Job 141393 was interrupted after its control completed. Its unpaired observation is listed and excluded from the comparisons. Job 141433 supplied the missing full pair. Seeds were 42, 73, 1352393831, 1491460648 and 1834304344. [Original runs](scores.tsv) · [Independent confirmation](confirmation.tsv)
 
+A subsequent frozen-binary recheck met both five-seed conditions and deployed packing. [New scores and deployment](recheck.md)
+
 ## Vocabulary head ablation
 
 The earlier standalone vocabulary fusion screen changed direction between seeds. The ablation reverses only the [vocabulary head patch](../layout-next/lm-head/candidate.patch) on the combined release, so the other three layout and fusion changes remain in both arms. The alternative writes vocabulary logits before running the separate greedy reduction. Its three linear and five greedy CPU-reference cases passed in job 141398.

@@ -1425,6 +1425,23 @@ __global__ void pack_expert_inputs(const ExpertTile* tiles, const int* count,
     packed[offset+256] = __float2half_rn(value - __half2float(hi));
 }
 
+// Convert one activation once, then scatter its two copies into the routed tiles.
+__global__ void pack_routed_tokens(const float* input, const int* packed_rows, __half* packed) {
+    constexpr int hidden = mc26::HIDDEN_SIZE;
+    const int token = blockIdx.y, col = blockIdx.x * blockDim.x + threadIdx.x;
+    const float value = input[token * hidden + col];
+    const __half hi = __float2half_rn(value);
+    const __half lo = __float2half_rn(value - __half2float(hi));
+    #pragma unroll
+    for (int choice = 0; choice < 2; ++choice) {
+        const int dst = packed_rows[2 * token + choice];
+        const int offset = ((dst / 16) * (hidden / 16) + col / 16) * 512
+                           + mma_lane_offset<true>(dst % 16, col);
+        packed[offset] = hi;
+        packed[offset + 256] = lo;
+    }
+}
+
 template<bool masked>
 __global__ void activate_experts(const ExpertTile* jobs, const int* count, const PackedExperts* weights,
                                  const float* partial, __half* middle, int capacity, int splits) {
@@ -1480,7 +1497,13 @@ static void run_experts(const ExpertTile* jobs, const int* count, int capacity,
     cuda_ops::DeviceBuffer<__half> packed(std::size_t(capacity)*16*hidden*2),
                                    middle(std::size_t(capacity)*16*inner*2);
     cuda_ops::DeviceBuffer<float> partial(std::size_t(capacity)*16*std::max(splits*2*inner,hidden));
-    pack_expert_inputs<masked><<<dim3(16*hidden/256,capacity),256,0,cuda_ops::forward_stream()>>>(jobs,count,input,packed.get());
+    if constexpr (masked) {
+        pack_routed_tokens<<<dim3(hidden/256,rows),256,0,cuda_ops::forward_stream()>>>(
+            input,packed_rows,packed.get());
+    } else {
+        pack_expert_inputs<false><<<dim3(16*hidden/256,capacity),256,0,cuda_ops::forward_stream()>>>(
+            jobs,count,input,packed.get());
+    }
     native_expert<true,masked><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
         reinterpret_cast<const uint4*>(packed.get()),partial.get(),gate_tiles,hidden/16,capacity,jobs,count,weights);
     activate_experts<masked><<<dim3(16*inner/256,capacity),256,0,cuda_ops::forward_stream()>>>(
