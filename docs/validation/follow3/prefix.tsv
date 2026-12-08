@@ -1,0 +1,3 @@
+run	requests	prefill_forwards	decode_forwards	rows	fifo_rows	duplicate	including_final	affected	tiles16	saved16	saved16_ideal	wide_forwards	cta_row_groups	saved32	saved32_ideal	cross128	cross16
+141387-42	1024	238	1228	17177	2770	142	142	31	1187	7	7	48	393	3	3	0	0
+141387-73	1024	239	1397	17113	2811	92	92	29	1179	5	5	52	407	3	3	0	0
