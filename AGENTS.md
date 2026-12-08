@@ -45,7 +45,7 @@ The user expects grading under the server's best operating conditions. Use the f
 
 ## Handoff
 
-**December 8, 2026.** The deployed MoE input packer converts each token once and writes both selected expert tiles at widths up to 16. Against frozen release `e08b197`, ten fresh pairs across five seeds improved **100.013 → 99.269 ms** weighted E2E (0/10,240 mismatches per arm, eight GPUs, 1,024 requests, caps 16/16, FIFO, warm-up off). Opposite-order five-seed passes saved 0.518 and 0.971 ms. The normal seed-42 launch passed at **97.924 ms**, 0/1,024. Across all 30 pairs packing saved 1.226 ms on average and won 22. [Recheck and release](docs/validation/follow3/recheck.md) · [Fresh scores](docs/validation/follow3/recheck.tsv)
+**December 8, 2026.** The deployed release activates only the two routed expert slots per token at narrow widths, bypasses L1 for their expert weight payloads and uses warp-native packing for narrow dense inputs. Against `2d7eee6`, ten matched comparisons over five seeds improved **101.754 → 98.027 ms** weighted E2E and **101.853 → 98.027 ms** grading E2E (1 → 0 mismatches per 10,240, eight GPUs, 1,024 requests, caps 16/16, FIFO, warm-up off). Omitting one 123.101 ms control observation leaves a 1.342 ms weighted gain. Activation alone averaged 99.112 ms. Keep the existing router and attention-value path. The normal seed-42 launch passed at 99.931 ms. [Five candidates, fixed checks, counters and adoption](docs/validation/five-dec8/README.md) · [Confirmation scores](docs/validation/five-dec8/confirm.tsv)
 
 Retain the grouped vocabulary head. After FIFO, intra-batch sharing could remove only 12/2,366 activation row tiles in two traces. The initial 20-pair packing study missed its adoption condition. [Earlier hypotheses and measurements](docs/validation/follow3/README.md)
 
@@ -55,6 +55,7 @@ The same rare first-token error on public input 400 occurred in separate officia
 
 | Release or decision | Measured result and reference |
 | --- | --- |
+| Dec 8, `2d7eee6` | Token-centric expert input packing saved 0.745 ms over ten fresh pairs against `e08b197` (100.013 → 99.269 ms). The normal seed-42 launcher passed at 97.924 ms. [Packing recheck](docs/validation/follow3/recheck.md) |
 | Dec 8, `e08b197` | Warp-order prefill packing, shared attention tiles, fused narrow Q/K/V with RoPE and KV writes, and grouped greedy logits improved the historical ten-pair mean from 100.360 to 99.263 ms. [Layouts and fusion](docs/validation/layout-next/README.md) · [Scorer observations](docs/validation/layout-next/scores.tsv) |
 | Dec 8, `4bcb43c` | Activation-only `cp.async` at 32×128 improved `0630f7d` from 102.339 to 101.608 ms over ten matched pairs. [Fixed tests, counters and release decision](docs/validation/async-activation/README.md) · [Scores](docs/validation/async-activation/scores.tsv) |
 | Dec 8, `0630f7d` | A single-block narrow decode O reduction and shared prefill Q/K/V improved `52a4a54` from 102.531 to 100.360 ms across ten matched pairs. This historical mean used a different set of runs from the asynchronous-copy study. [Projection changes](docs/december-latency.md) · [Scores](docs/validation/dec7-scores.tsv) |

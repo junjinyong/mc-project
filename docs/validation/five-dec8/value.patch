@@ -1,0 +1,18 @@
+--- a/src/layer.cu
++++ b/src/layer.cu
+@@ -153,9 +153,14 @@
+     const float denominator = __shfl_sync(0xffffffffu,sum,0);
+     for (int pos=lane;pos<count;pos+=32) weights[head][pos] /= denominator;
+     __syncwarp();
++    // Every query head has finished reading keys before the tile holds values.
++    __syncthreads();
++    for (int pos=head;pos<count;pos+=group)
++        keys[pos][lane] = reinterpret_cast<const float4*>(v + pos*kv_width + kh*dim)[lane];
++    __syncthreads();
+     float4 context{};
+     for (int pos=0;pos<count;++pos) {
+-        const float4 value = reinterpret_cast<const float4*>(v + pos*kv_width + kh*dim)[lane];
++        const float4 value = keys[pos][lane];
+         const float w = weights[head][pos];
+         context.x += w*value.x; context.y += w*value.y;
+         context.z += w*value.z; context.w += w*value.w;

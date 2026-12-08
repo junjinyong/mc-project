@@ -1,0 +1,31 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -1283,7 +1283,8 @@
+     const auto stream = cuda_ops::forward_stream();
+     const int input_blocks = (mt*16*k+255)/256;
+     if (rows <= 16) {
+-        pack_activation_tiles<true><<<input_blocks,256,0,stream>>>(x,input.get(),rows,k);
++        if (k%64 == 0) pack_prefill(x,input.get(),rows,k,stream);
++        else pack_activation_tiles<true><<<input_blocks,256,0,stream>>>(x,input.get(),rows,k);
+         if (fused_output) {
+             fused_decode_output<<<nt,256,0,stream>>>(reinterpret_cast<const uint4*>(input.get()),rows,
+                                                      ProjectionOutput{view(),bias,y});
+@@ -1323,8 +1324,7 @@
+     cuda_ops::DeviceBuffer<float> partial(splits*nt*256);
+     cuda_ops::DeviceBuffer<LogitWinner> groups(rows*vocab_groups);
+     const auto stream = cuda_ops::forward_stream();
+-    pack_activation_tiles<true><<<mc26::HIDDEN_SIZE/16,256,0,stream>>>(
+-        x,input.get(),rows,mc26::HIDDEN_SIZE);
++    pack_prefill(x,input.get(),rows,mc26::HIDDEN_SIZE,stream);
+     packed_decode_projection<<<dim3(blocks,1,splits),128,0,stream>>>(
+         reinterpret_cast<const uint4*>(input.get()),head.weight,partial.get(),nt,kt);
+     finish_head_groups<<<dim3((vocab_groups+7)/8,rows),256,0,stream>>>(partial.get(),head,groups.get());
+@@ -1339,7 +1339,7 @@
+     const auto stream = cuda_ops::forward_stream();
+     cuda_ops::DeviceBuffer<__half> input(qkv_kt*512);
+     cuda_ops::DeviceBuffer<float> partial(q_partials + 2*kv_partials);
+-    pack_activation_tiles<true><<<16*mc26::HIDDEN_SIZE/256,256,0,stream>>>(x,input.get(),rows,mc26::HIDDEN_SIZE);
++    pack_prefill(x,input.get(),rows,mc26::HIDDEN_SIZE,stream);
+     decode_qkv_product<<<q_blocks+2*kv_blocks,128,0,stream>>>(input.get(),partial.get(),q,k,v);
+     const int elements = rows*(q_width + 2*kv_width);
+     if (cache)

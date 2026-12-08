@@ -899,11 +899,17 @@ __device__ __forceinline__ unsigned expand_expert_pair(unsigned code, unsigned b
     return ((code&0x80008000u) | ((code>>1)&0x3ff83ff8u)) + base;
 }
 
+template<bool stream_weights = false>
 __device__ __forceinline__ uint4 expert_fragment(const ExpertWeightView& view, int tile, int lane) {
     const unsigned* data = static_cast<const unsigned*>(view.data) + tile*128;
-    const uint2 xy = reinterpret_cast<const uint2*>(data)[lane];
-    const unsigned z = data[64+lane], base = view.base[tile];
-    if (base==0xffff) return make_uint4(xy.x,xy.y,z,data[96+lane]);
+    const uint2* pair = reinterpret_cast<const uint2*>(data) + lane;
+    const uint2 xy = stream_weights ? __ldcg(pair) : *pair;
+    const unsigned z = stream_weights ? __ldcg(data + 64 + lane) : data[64 + lane];
+    const unsigned base = view.base[tile];
+    if (base==0xffff) {
+        const unsigned w = stream_weights ? __ldcg(data + 96 + lane) : data[96 + lane];
+        return make_uint4(xy.x,xy.y,z,w);
+    }
     constexpr unsigned mask = 0x000f000fu;
     const unsigned w = ((xy.x&mask)<<4) | ((xy.y&mask)<<8) | ((z&mask)<<12);
     const unsigned pair_base = base*0x10001u;
@@ -934,7 +940,7 @@ __global__ void native_expert(const uint4* input, float* partial, int nt, int kt
     for (int chunk=first; chunk<end; chunk+=8) {
         float high[8]{}, low[8]{};
         for (int k=chunk; k<min(chunk+8,end); ++k) {
-            const uint4 b = expert_fragment(view,weight_offset+k,lane);
+            const uint4 b = expert_fragment<masked>(view,weight_offset+k,lane);
             const uint4* x = input+(m*kt+k)*64+lane;
             const uint4 a = masked ? read_live_fragment(x,lane/4,live) : x[0];
             const uint4 residual = masked ? read_live_fragment(x+32,lane/4,live) : x[32];
@@ -1283,7 +1289,8 @@ bool PackedMatrix::project(const float* x, const float* bias, float* y, std::siz
     const auto stream = cuda_ops::forward_stream();
     const int input_blocks = (mt*16*k+255)/256;
     if (rows <= 16) {
-        pack_activation_tiles<true><<<input_blocks,256,0,stream>>>(x,input.get(),rows,k);
+        if (k%64 == 0) pack_prefill(x,input.get(),rows,k,stream);
+        else pack_activation_tiles<true><<<input_blocks,256,0,stream>>>(x,input.get(),rows,k);
         if (fused_output) {
             fused_decode_output<<<nt,256,0,stream>>>(reinterpret_cast<const uint4*>(input.get()),rows,
                                                      ProjectionOutput{view(),bias,y});
@@ -1323,8 +1330,7 @@ bool tensor_ops::project_greedy_head(const float* x, std::size_t rows, Projectio
     cuda_ops::DeviceBuffer<float> partial(splits*nt*256);
     cuda_ops::DeviceBuffer<LogitWinner> groups(rows*vocab_groups);
     const auto stream = cuda_ops::forward_stream();
-    pack_activation_tiles<true><<<mc26::HIDDEN_SIZE/16,256,0,stream>>>(
-        x,input.get(),rows,mc26::HIDDEN_SIZE);
+    pack_prefill(x,input.get(),rows,mc26::HIDDEN_SIZE,stream);
     packed_decode_projection<<<dim3(blocks,1,splits),128,0,stream>>>(
         reinterpret_cast<const uint4*>(input.get()),head.weight,partial.get(),nt,kt);
     finish_head_groups<<<dim3((vocab_groups+7)/8,rows),256,0,stream>>>(partial.get(),head,groups.get());
@@ -1339,7 +1345,7 @@ void tensor_ops::project_decode_qkv(const float* x, int rows, ProjectionOutput q
     const auto stream = cuda_ops::forward_stream();
     cuda_ops::DeviceBuffer<__half> input(qkv_kt*512);
     cuda_ops::DeviceBuffer<float> partial(q_partials + 2*kv_partials);
-    pack_activation_tiles<true><<<16*mc26::HIDDEN_SIZE/256,256,0,stream>>>(x,input.get(),rows,mc26::HIDDEN_SIZE);
+    pack_prefill(x,input.get(),rows,mc26::HIDDEN_SIZE,stream);
     decode_qkv_product<<<q_blocks+2*kv_blocks,128,0,stream>>>(input.get(),partial.get(),q,k,v);
     const int elements = rows*(q_width + 2*kv_width);
     if (cache)
@@ -1444,13 +1450,24 @@ __global__ void pack_routed_tokens(const float* input, const int* packed_rows, _
 
 template<bool masked>
 __global__ void activate_experts(const ExpertTile* jobs, const int* count, const PackedExperts* weights,
-                                 const float* partial, __half* middle, int capacity, int splits) {
+                                 const float* partial, __half* middle, int capacity, int splits,
+                                 const int* packed_rows) {
     constexpr int n = mc26::EXPERT_INTERMEDIATE_SIZE, stride = 2*n;
-    const int tile = blockIdx.y;
-    if (tile >= *count) return;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    const int row = i/n, col = i%n, expert = jobs[tile].expert;
-    if (masked && row>=jobs[tile].count) return;
+    int tile, row, col;
+    if constexpr (masked) {
+        if (i >= n) return;
+        const int slot = packed_rows[blockIdx.y];
+        tile = slot/16;
+        row = slot%16;
+        col = i;
+    } else {
+        tile = blockIdx.y;
+        if (tile >= *count) return;
+        row = i/n;
+        col = i%n;
+    }
+    const int expert = jobs[tile].expert;
     const int off = tile*16*stride + (col/16)*256 + row*16 + col%16;
     float sum = 0.0f, up = 0.0f;
     for (int s=0; s<splits; ++s) {
@@ -1506,8 +1523,9 @@ static void run_experts(const ExpertTile* jobs, const int* count, int capacity,
     }
     native_expert<true,masked><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
         reinterpret_cast<const uint4*>(packed.get()),partial.get(),gate_tiles,hidden/16,capacity,jobs,count,weights);
-    activate_experts<masked><<<dim3(16*inner/256,capacity),256,0,cuda_ops::forward_stream()>>>(
-        jobs,count,weights,partial.get(),middle.get(),capacity,splits);
+    const dim3 activation_grid = masked ? dim3((inner+255)/256,2*rows) : dim3(16*inner/256,capacity);
+    activate_experts<masked><<<activation_grid,256,0,cuda_ops::forward_stream()>>>(
+        jobs,count,weights,partial.get(),middle.get(),capacity,splits,packed_rows);
     native_expert<false,masked><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
         reinterpret_cast<const uint4*>(middle.get()),partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
     combine_down<<<(rows*hidden+255)/256,256,0,cuda_ops::forward_stream()>>>(

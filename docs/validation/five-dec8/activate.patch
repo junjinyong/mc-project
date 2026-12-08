@@ -1,0 +1,44 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -1444,13 +1444,24 @@
+
+ template<bool masked>
+ __global__ void activate_experts(const ExpertTile* jobs, const int* count, const PackedExperts* weights,
+-                                 const float* partial, __half* middle, int capacity, int splits) {
++                                 const float* partial, __half* middle, int capacity, int splits,
++                                 const int* packed_rows) {
+     constexpr int n = mc26::EXPERT_INTERMEDIATE_SIZE, stride = 2*n;
+-    const int tile = blockIdx.y;
+-    if (tile >= *count) return;
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+-    const int row = i/n, col = i%n, expert = jobs[tile].expert;
+-    if (masked && row>=jobs[tile].count) return;
++    int tile, row, col;
++    if constexpr (masked) {
++        if (i >= n) return;
++        const int slot = packed_rows[blockIdx.y];
++        tile = slot/16;
++        row = slot%16;
++        col = i;
++    } else {
++        tile = blockIdx.y;
++        if (tile >= *count) return;
++        row = i/n;
++        col = i%n;
++    }
++    const int expert = jobs[tile].expert;
+     const int off = tile*16*stride + (col/16)*256 + row*16 + col%16;
+     float sum = 0.0f, up = 0.0f;
+     for (int s=0; s<splits; ++s) {
+@@ -1506,8 +1517,9 @@
+     }
+     native_expert<true,masked><<<dim3(gate_tiles/4,capacity,splits),128,0,cuda_ops::forward_stream()>>>(
+         reinterpret_cast<const uint4*>(packed.get()),partial.get(),gate_tiles,hidden/16,capacity,jobs,count,weights);
+-    activate_experts<masked><<<dim3(16*inner/256,capacity),256,0,cuda_ops::forward_stream()>>>(
+-        jobs,count,weights,partial.get(),middle.get(),capacity,splits);
++    const dim3 activation_grid = masked ? dim3((inner+255)/256,2*rows) : dim3(16*inner/256,capacity);
++    activate_experts<masked><<<activation_grid,256,0,cuda_ops::forward_stream()>>>(
++        jobs,count,weights,partial.get(),middle.get(),capacity,splits,packed_rows);
+     native_expert<false,masked><<<dim3(down_tiles/4,capacity),128,0,cuda_ops::forward_stream()>>>(
+         reinterpret_cast<const uint4*>(middle.get()),partial.get(),down_tiles,inner/16,capacity,jobs,count,weights);
+     combine_down<<<(rows*hidden+255)/256,256,0,cuda_ops::forward_stream()>>>(

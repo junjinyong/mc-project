@@ -1,0 +1,75 @@
+--- a/src/layer.cu
++++ b/src/layer.cu
+@@ -297,10 +297,10 @@
+
+ // One warp per expert dot product. Each block selects the two experts for a
+ // token using the same quantization and tie handling as the CPU router.
+-__global__ void project_and_route(const float* x, const float* weight, int* selected) {
++__device__ float router_dot(const float* x, const float* weight, int token, int expert) {
+     constexpr int width = mc26::HIDDEN_SIZE;
+-    const int lane = threadIdx.x, expert = threadIdx.y;
+-    const float4* input = reinterpret_cast<const float4*>(x + blockIdx.x*width);
++    const int lane = threadIdx.x;
++    const float4* input = reinterpret_cast<const float4*>(x + token*width);
+     const float4* coeff = reinterpret_cast<const float4*>(weight + expert*width);
+     float sum = 0.0f;
+     for (int j = lane; j < width/4; j += warpSize) {
+@@ -312,6 +312,19 @@
+     }
+     for (int offset = 16; offset; offset /= 2)
+         sum += __shfl_down_sync(0xffffffffu, sum, offset);
++    return sum;
++}
++
++__global__ void project_router_scores(const float* x, const float* weight, float* scores) {
++    const int token = blockIdx.y;
++    const int expert = blockIdx.x * blockDim.y + threadIdx.y;
++    const float score = router_dot(x,weight,token,expert);
++    if (!threadIdx.x) scores[token*mc26::NUM_EXPERTS + expert] = score;
++}
++
++__global__ void project_and_route(const float* x, const float* weight, int* selected) {
++    const int expert = threadIdx.y, lane = threadIdx.x;
++    const float sum = router_dot(x,weight,blockIdx.x,expert);
+     __shared__ float scores[mc26::NUM_EXPERTS];
+     if (!lane) scores[expert] = sum;
+     __syncthreads();
+@@ -374,9 +387,18 @@
+ namespace {
+ constexpr int routed_rows = 16;
+
+-__global__ void make_routed_tiles(const int* selected, int choices, ExpertTile* tiles, int* tile_count, int* packed_rows) {
++template<bool from_scores>
++__global__ void make_routed_tiles(const int* selected, int choices, ExpertTile* tiles, int* tile_count,
++                                  int* packed_rows, const float* scores) {
+     __shared__ int counts[mc26::NUM_EXPERTS], starts[mc26::NUM_EXPERTS];
+     const int e = threadIdx.y, lane = threadIdx.x;
++    __shared__ int narrow_choices[2*routed_rows];
++    if constexpr (from_scores) {
++        if (lane == 0 && e < choices/2)
++            select_two(scores + e*mc26::NUM_EXPERTS,narrow_choices + 2*e);
++        __syncthreads();
++        selected = narrow_choices;
++    }
+     int count = 0;
+     for (int base = 0; base < choices; base += 32) {
+         const int i = base + lane;
+@@ -426,8 +448,16 @@
+
+         const auto stream = cuda_ops::forward_stream();
+         const dim3 workers(32, mc26::NUM_EXPERTS);
+-        project_and_route<<<rows,workers,0,stream>>>(input, router, selected.get());
+-        make_routed_tiles<<<1,workers,0,stream>>>(selected.get(), choices, jobs.get(), count.get(), packed_rows.get());
++        if (rows <= routed_rows) {
++            constexpr int experts_per_block = 4;
++            cuda_ops::DeviceBuffer<float> scores(rows*mc26::NUM_EXPERTS);
++            const dim3 blocks(mc26::NUM_EXPERTS/experts_per_block,rows);
++            project_router_scores<<<blocks,dim3(32,experts_per_block),0,stream>>>(input,router,scores.get());
++            make_routed_tiles<true><<<1,workers,0,stream>>>(nullptr,choices,jobs.get(),count.get(),packed_rows.get(),scores.get());
++        } else {
++            project_and_route<<<rows,workers,0,stream>>>(input,router,selected.get());
++            make_routed_tiles<false><<<1,workers,0,stream>>>(selected.get(),choices,jobs.get(),count.get(),packed_rows.get(),nullptr);
++        }
+         tensor_ops::project_experts(jobs.get(), count.get(), capacity, table.get(), input, output,
+                                     packed_rows.get(), rows, residual);
+         cuda_ops::check(cudaGetLastError(), "grouped experts");

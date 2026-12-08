@@ -1,0 +1,32 @@
+--- a/src/tensor.cu
++++ b/src/tensor.cu
+@@ -899,11 +899,17 @@
+     return ((code&0x80008000u) | ((code>>1)&0x3ff83ff8u)) + base;
+ }
+
++template<bool stream_weights = false>
+ __device__ __forceinline__ uint4 expert_fragment(const ExpertWeightView& view, int tile, int lane) {
+     const unsigned* data = static_cast<const unsigned*>(view.data) + tile*128;
+-    const uint2 xy = reinterpret_cast<const uint2*>(data)[lane];
+-    const unsigned z = data[64+lane], base = view.base[tile];
+-    if (base==0xffff) return make_uint4(xy.x,xy.y,z,data[96+lane]);
++    const uint2* pair = reinterpret_cast<const uint2*>(data) + lane;
++    const uint2 xy = stream_weights ? __ldcg(pair) : *pair;
++    const unsigned z = stream_weights ? __ldcg(data + 64 + lane) : data[64 + lane];
++    const unsigned base = view.base[tile];
++    if (base==0xffff) {
++        const unsigned w = stream_weights ? __ldcg(data + 96 + lane) : data[96 + lane];
++        return make_uint4(xy.x,xy.y,z,w);
++    }
+     constexpr unsigned mask = 0x000f000fu;
+     const unsigned w = ((xy.x&mask)<<4) | ((xy.y&mask)<<8) | ((z&mask)<<12);
+     const unsigned pair_base = base*0x10001u;
+@@ -934,7 +940,7 @@
+     for (int chunk=first; chunk<end; chunk+=8) {
+         float high[8]{}, low[8]{};
+         for (int k=chunk; k<min(chunk+8,end); ++k) {
+-            const uint4 b = expert_fragment(view,weight_offset+k,lane);
++            const uint4 b = expert_fragment<masked>(view,weight_offset+k,lane);
+             const uint4* x = input+(m*kt+k)*64+lane;
+             const uint4 a = masked ? read_live_fragment(x,lane/4,live) : x[0];
+             const uint4 residual = masked ? read_live_fragment(x+32,lane/4,live) : x[32];
