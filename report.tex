@@ -5,13 +5,29 @@
 % docs/expert-register-packing.md, docs/validation/roofline/gate-confirm.tsv,
 % docs/validation/ampere-dec8/README.md. The specification is docs/2026MC-Fall-Project.pdf.
 % The only required image is figure/1.png, relative to this file.
-% Capture the output of the following commands together in ONE terminal screenshot.
-% Run them from the repository root. They display saved evaluator logs; no GPU job is needed.
-% pattern='^(Validation: PASSED|Weighted E2E latency:|Grading E2E latency:|Mismatched requests:)'
-% echo 'Before: 40857b3 | seed 42 | 8 GPUs | 1024 requests | caps 16/16'
-% grep -E "$pattern" obj/benchmarks/runs/batch16-40857b3-ntgjj60k/evaluator.log
-% echo 'After: f9dd0ba | seed 42 | 8 GPUs | 1024 requests | caps 16/16'
-% grep -E "$pattern" obj/validation/roofline/production-42.log
+% Live reproduction for figure/1.png. Use the same login Bash session for all steps.
+% Before each Slurm submission check "squeue -p mc" and "squeue --me -p mc".
+% 1. Prepare separate Git worktrees and build both commits on one compute node.
+% cd /home/n8/mc43/mc-project
+% mkdir -p obj figure
+% trial=$(mktemp -d "$PWD/obj/report-live.XXXXXX")
+% git worktree add --detach "$trial/before" 40857b3
+% git worktree add --detach "$trial/after" f9dd0ba
+% srun -p mc -N1 -n1 -c4 --gres=gpu:1 -t 2:00 bash -c 'make -j4 -C "$1/before" && make -j4 -C "$1/after"' _ "$trial"
+% 2. Fix the topology, batch caps and seed. run.sh obtains its own allocation.
+% export PARTITION=mc NODES=2 GPUS_PER_NODE=4 RANKS_PER_NODE=4
+% export MC_BATCH_SIZE=16 MC_PREFILL_BATCH=16 MC_PREFIX_CACHE=fifo
+% set -o pipefail
+% keep='^salloc: (Pending job allocation|Granted job allocation|error:)|^(Validation:|Weighted E2E latency:|Grading E2E latency:|Mismatched requests:)'
+% 3. Run the early GPU implementation. Keep the terminal open after it finishes.
+% cd "$trial/before"
+% git log -1 --format='Before %h | seed 42 | 8 GPUs | 1024 requests | caps 16/16'
+% ./run.sh -v -n 1024 --seed 42 -o /dev/null 2>&1 | tee "$trial/before.log" | grep --line-buffered -E "$keep"
+% 4. Run the release. Capture both commit IDs, job IDs, validation and latency.
+% cd "$trial/after"
+% git log -1 --format='After %h | seed 42 | 8 GPUs | 1024 requests | caps 16/16'
+% ./run.sh -v -n 1024 --seed 42 -o /dev/null 2>&1 | tee "$trial/after.log" | grep --line-buffered -E "$keep"
+% Save the screenshot as figure/1.png beside report.tex in the main checkout.
 
 \documentclass[a4paper, 12pt]{article}
 \usepackage[margin=1in]{geometry}
@@ -115,8 +131,8 @@ CPU 프로파일에서 관찰한 45.756초 중 29.831초(65.2\%)가 행렬곱 �
 \begin{figure}[htbp]
     \centering
     \includegraphics[width=0.96\linewidth,height=0.22\textheight,keepaspectratio]{figure/1.png}
-    \caption{시드 42의 실제 평가기 출력. 위는 초기 GPU 구현, 아래는 최종 구현이다.
-    두 실행 모두 검증을 켜고 warm-up을 껐다.}
+    \caption{시드 42로 다시 실행한 평가기 출력. 위는 초기 GPU 구현(\texttt{40857b3}), 아래는 최종 구현(\texttt{f9dd0ba})이다.
+    표~\ref{tab:history}의 개발 당시 측정과 별도로 같은 조건에서 검증하였다.}
     \label{fig:before-after}
 \end{figure}
 \FloatBarrier
