@@ -942,8 +942,18 @@ __global__ void native_expert(const uint4* input, float* partial, int nt, int kt
         for (int k=chunk; k<min(chunk+8,end); ++k) {
             const uint4 b = expert_fragment<masked>(view,weight_offset+k,lane);
             const uint4* x = input+(m*kt+k)*64+lane;
-            const uint4 a = masked ? read_live_fragment(x,lane/4,live) : x[0];
-            const uint4 residual = masked ? read_live_fragment(x+32,lane/4,live) : x[32];
+            uint4 a, residual;
+            if constexpr (gate_up && masked) {
+                // Each live row supplies its high and residual pairs in one transaction.
+                const uint4 zero{};
+                const uint4 lower = lane/4 < live ? x[0] : zero;
+                const uint4 upper = lane/4+8 < live ? x[32] : zero;
+                a = make_uint4(lower.x, upper.x, lower.y, upper.y);
+                residual = make_uint4(lower.z, upper.z, lower.w, upper.w);
+            } else {
+                a = masked ? read_live_fragment(x,lane/4,live) : x[0];
+                residual = masked ? read_live_fragment(x+32,lane/4,live) : x[32];
+            }
             mma_16x8(high,a,b.x,b.y);
             mma_16x8(high+4,a,b.z,b.w);
             mma_16x8(low,residual,b.x,b.y);
@@ -1441,10 +1451,12 @@ __global__ void pack_routed_tokens(const float* input, const int* packed_rows, _
     #pragma unroll
     for (int choice = 0; choice < 2; ++choice) {
         const int dst = packed_rows[2 * token + choice];
-        const int offset = ((dst / 16) * (hidden / 16) + col / 16) * 512
-                           + mma_lane_offset<true>(dst % 16, col);
+        const int lane = (dst % 8)*4 + (col % 8)/2;
+        const int row_half = (dst % 16)/8, col_half = (col % 16)/8;
+        const int fragment = (dst/16)*(hidden/16) + col/16;
+        const int offset = fragment*512 + (row_half*32+lane)*8 + col_half*2 + col%2;
         packed[offset] = hi;
-        packed[offset + 256] = lo;
+        packed[offset+4] = lo;
     }
 }
 

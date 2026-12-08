@@ -85,6 +85,30 @@ The live-row gate/up packing also won both screen seeds and improved the fixed p
 
 For confirmation, use an independent two-order, five-seed crossover. Judge the paired grading differences including every completed comparable run. Check the direction in both orders, number of wins, median and sensitivity to extreme runs before attributing a release improvement. The seeds are 42, 73, 1352393831, 1491460648 and 1834304344. Keep isolated fixed timings and online estimates separate. [Screen observations](screen.tsv)
 
+### Independent five-seed comparisons
+
+| Candidate | Control → candidate weighted ms | Mean change, ms | Five-seed changes by order, ms | Median paired change, ms | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Down, two weight fragments | 98.779 → 98.785 | +0.006 | −0.428 / +0.441 | +0.033 | 5/10 |
+| O, native lane order | 98.779 → 98.244 | −0.534 | −0.809 / −0.260 | −0.600 | 6/10 |
+| Prefill, eight warps | 97.591 → 98.797 | +1.206 | +1.621 / +0.791 | +1.108 | 1/10 |
+
+All three candidates and their controls had zero mismatches in confirmation. The initial apparent benefit of the prefill change reversed under the larger comparison, in line with its slower fixed burst projections. The down change traded places with its control when the order changed. O retained a much smaller advantage than its two-seed screen suggested. The fixed operator and bank counters give no evidence for a multi-millisecond benefit from removing shared store conflicts. [Individual five-seed runs](confirm.tsv)
+
+### Deployment decision
+
+| Frozen binary | Ten-pair mean weighted E2E, ms | First / opposite order five-seed means, ms | Faster than control | Mismatches |
+| --- | ---: | ---: | ---: | ---: |
+| Control `9111214` | 97.746 | 98.230 / 97.261 | — | 0/10,240 |
+| **Gate/up live-row packing** | **96.589** | **97.361 / 95.817** | **9/10** | **0/10,240** |
+| Live-row packing plus native O stores | 96.631 | 96.772 / 96.489 | 7/10 | 0/10,240 |
+
+Deploy live-row packing alone. It saved 1.157 ms (1.18%) on average and 0.837 ms at the paired median. The two five-seed passes saved 0.869 and 1.444 ms. Dropping the most favorable pair still leaves a 0.871 ms saving over the remaining nine. On exactly the same allocations, adding the O layout to live-row packing cost 0.042 ms on average and 0.215 ms at the median. The combination beat the simpler candidate in 4/10 pairs. O's 0.534 ms stand-alone result did not transfer on top of the selected change. The scorer SHA-256 of the selected binary was `3a6ad51805089a5f6ad29bbcc9ede16a8dc1f029db231880cfd0bd4367d463f9`. [Every matched run and binary hash](gate-confirm.tsv)
+
+Compute job 142539 rebuilt the production target. Normalized host instructions, read-only constants and all 54 named CUDA instruction streams matched the scored binary. The production SHA-256 is `28961d976829e1f5e7e34f72e4669820496ed9e636eba870af6fa6ca253653b5`. Job 142542 used the normal launcher `./run.sh -v -n 1024 --seed 42 -o /dev/null` on b1/b7 and scored **99.040 ms weighted and grading E2E, 0/1,024 mismatches**. A fresh Nsight Compute capture of the selected kernel reproduced the reduced 4.515 sectors per global load request and measured 97.440 µs at profiler-controlled base clocks. The matched profiling job measured 97.024 µs. [Release counters](release-counters.tsv)
+
+The final online Nsight Systems job 142545 validated all 1,024 requests, with 151.917 ms of instrumented weighted E2E. In three marked full-width forwards the 32 input-pack kernels took 0.0502–0.0505 ms versus 0.0583–0.0584 ms in release-control job 142327. The entire graph took 7.253–7.327 ms versus 6.867–7.017 ms. The sampled gate/up and down kernels also took longer on the new trace. The two online captures ran independently and did not hold expert routes or worker batch membership fixed. Only the fixed-route A/B isolates the gate/up memory mechanism. Only unprofiled evaluator runs establish its contribution to scoring. [Full online windows](windows.tsv) · [Extraction from the Nsight Systems export](windows.py)
+
 ## Reproduction
 
 Export each arm from revision `9111214` to `obj/validation/roofline/ARM`. Set `RF_BASE_SNAPSHOT` to the absolute path to the clean control export. For each candidate apply its patch to the export. The following example assumes the working directory is the repository root.
@@ -100,6 +124,8 @@ for arm in base gate rowpack down metadata qkv output swizzle prefill; do
 done
 export RF_BASE_SNAPSHOT="$PWD/$root/base"
 ```
+
+The `rf-rows-output` scorer uses a separate export with the O patch followed by the gate/up row-packing patch. Its CPU checks in job 142479 passed MoE, linear, attention, cached decoder and packed decoder.
 
 Build each directory with `make -C "$root/$arm" -j6` on a compute node. Run the affected groups with [operator-checks.sh](../round-three/operator-checks.sh). In fresh single-GPU allocations run `bash docs/validation/roofline/profile.sh base expert qkv output prefill` for the initial profile and `bash docs/validation/roofline/local.sh FAMILY` for matched evidence. Families are `expert`, `dense`, `prefill`, `swizzle` and `metadata`. Use `rowpack` for the gate/up input-layout refinement. Use [metrics.py](metrics.py) on exported CSV files and [results.py](results.py) in `fixed` mode on the resulting fixed-output directories.
 
