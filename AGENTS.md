@@ -45,6 +45,8 @@ The user expects grading under the server's best operating conditions. Use the f
 
 ## Handoff
 
+**December 8 submission verification.** All ten files pulled from the course submission system matched the repository at `a42e97b`. A clean course skeleton with those files built in Slurm job 143186 and averaged **94.231 ms** weighted and grading E2E (five seeds, 1,024 requests per seed, eight GPUs, caps 16/16, FIFO, warm-up off, 0/5,120 mismatches). [Project retrospective](README.md) · [Evaluator results](docs/validation/submission/scores.tsv) · [Submitted file hashes](docs/validation/submission/files.sha256)
+
 **December 8 final build check.** Slurm job 143103 rebuilt the working sources with `make -B -j4`. Host code, normalized constant data and all 54 compiled CUDA functions matched the frozen `f9dd0ba` scorer. The default launcher (`./run.sh -v -n 1024 --seed "$seed" -o /dev/null`) averaged **96.635 ms** weighted and grading E2E over the same five seeds on eight GPUs, with **0/5,120** mismatches. [Per-seed results and job IDs](docs/validation/roofline/release-recheck.tsv)
 
 **December 8, Ampere follow-up.** Retain the `f9dd0ba` inference implementation. Five candidates passed CPU and fixed-input tests. Three-stage prefill cost 2.269 ms over ten pairs. Repacking down inputs cost 0.271 ms grading E2E over twenty pairs. The gate/up L2 evict-first hint saved 0.740 ms grading across five seeds twice but changed it by +3.519 ms with 1/4 wins on the two influential seeds in a fresh crossover. The layout and hint each produced one previously observed input-400 mismatch in the second study. [All five attempts and release decision](docs/validation/ampere-dec8/README.md)
