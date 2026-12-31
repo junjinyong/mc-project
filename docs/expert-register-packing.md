@@ -48,7 +48,7 @@ Three rank-4 Nsight Systems replays in job 103533 placed **3.019 ms in gate/up a
 
 ## Reproduction
 
-Use separate snapshots and check the partition queue and your own jobs before each allocation. For a fresh checkout, the following prepares build directories for the existing paired scorer. Skip the preparation for a label with a verified matching snapshot. The gate/up-only comparison uses the branch `codex/expert-gate-packing`.
+Use separate snapshots and check the partition queue and your own jobs before each allocation. For a fresh checkout, the following prepares build directories for the existing paired scorer. Skip the preparation for a label with a verified matching snapshot. The gate/up-only comparison uses the tag `archive/expert-gate-packing`.
 
 ```bash
 r="$PWD/obj/validation/round-four"

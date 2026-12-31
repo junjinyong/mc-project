@@ -150,7 +150,7 @@ The new kernel improved the two-seed mean under the same backlog policy by 0.962
 
 ## Reproduction
 
-Start from the repository root, check both Slurm queues before each allocation, and build snapshots on compute nodes. The control executable is the archived `11829d0` in `obj/validation/round-four/expert-packed`. The masked source is `b38deb8` on `codex/expert-padding-rows`. Create the following directories only for a fresh reproduction.
+Start from the repository root, check both Slurm queues before each allocation, and build snapshots on compute nodes. The control executable is the archived `11829d0` in `obj/validation/round-four/expert-packed`. The masked source is commit `b38deb8` in the history of `main`. Create the following directories only for a fresh reproduction.
 
 ```bash
 r="$PWD/obj/validation/expert-padding"

@@ -28,7 +28,7 @@ The combined Q/O, logits and graph candidate `df9c6ae` passed the CPU-reference 
 
 ## Interactions in the combined model
 
-We kept Q/O weight reuse, the asynchronous full-logit path and direct graph buffers together at `df9c6ae`. Across six matched development comparisons and two additional comparisons on the other two seeds, the combined binary won all eight, with zero mismatches. Averaging repeats within each seed and then giving the five seeds equal weight yielded **131.438 → 125.395 ms**, or **6.043 ms saved**. The dispatcher placement and urgent stream stayed on their experimental branches. The guarded urgent-stream follow-up also lost on seed 1491460648 by 5.117 ms. [Matched follow-up runs](validation/round-four/followup.tsv)
+We kept Q/O weight reuse, the asynchronous full-logit path and direct graph buffers together at `df9c6ae`. Across six matched development comparisons and two additional comparisons on the other two seeds, the combined binary won all eight, with zero mismatches. Averaging repeats within each seed and then giving the five seeds equal weight yielded **131.438 → 125.395 ms**, or **6.043 ms saved**. The dispatcher placement and urgent-stream experiments are preserved under `archive/round-four-affinity-pool` and `archive/round-four-urgent-guard`. The guarded urgent-stream follow-up also lost on seed 1491460648 by 5.117 ms. [Matched follow-up runs](validation/round-four/followup.tsv)
 
 The removal comparisons ran on the three development seeds. Each row compares the combined build with a separate build retaining the other two features. A positive value is the increase in grading E2E when the indicated feature is removed. These effects depend on their companions and cannot be added.
 

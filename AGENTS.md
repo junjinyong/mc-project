@@ -65,6 +65,8 @@ The same rare first-token error on public input 400 occurred in separate officia
 
 ## Earlier evidence
 
+Merged experiments are in the history of `main`. For comparison builds with separate histories, list the preserved snapshots with `git tag --list "archive/*"`.
+
 | Release or decision | Measured result and reference |
 | --- | --- |
 | Dec 8, `2d7eee6` | Token-centric expert input packing saved 0.745 ms over ten fresh pairs against `e08b197` (100.013 → 99.269 ms). The normal seed-42 launcher passed at 97.924 ms. [Packing recheck](docs/validation/follow3/recheck.md) |

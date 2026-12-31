@@ -28,7 +28,7 @@ Each row averages two mirrored launch orders on the same seed. Within each tripl
 | 1352393831 | 132.113 | 135.570 | 132.757 |
 | Mean | 133.502 | 135.586 | 135.215 |
 
-Row compaction changed mean weighted E2E by +2.084 ms and won 3 of six comparisons. The rotary table changed it by +1.712 ms and won 1 of six. The isolated layer saving is real, but it affects only the last layer on forwards with surplus rows. The across-run variation is larger than this saving. Retain the frozen production model and keep both candidates on the experiment branches.
+Row compaction changed mean weighted E2E by +2.084 ms and won 3 of six comparisons. The rotary table changed it by +1.712 ms and won 1 of six. The isolated layer saving is real, but it affects only the last layer on forwards with surplus rows. The across-run variation is larger than this saving. The production model was retained. The candidate revisions are tagged `archive/final-layer-rows` and `archive/rope-table-ab`.
 
 ## Reproduction
 
