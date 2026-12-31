@@ -2,6 +2,12 @@
 
 **94.231 ms mean priority-weighted end-to-end latency, with 0 mismatches across 5,120 requests.** This was the December 8 independent rebuild of the submission for SNU Multicore Computing, Fall 2026. Each of five seeds scheduled 1,024 requests for Phi-tiny-MoE-instruct on two four-GPU nodes. The clock starts at each request's scheduled arrival and stops when MPI rank 0 submits its output, so queueing and communication count. Each request generates up to eight tokens. [Submitted report (Korean, PDF)](report.pdf) · [Per-seed results and Slurm jobs](docs/validation/submission/scores.tsv)
 
+## Final grading
+
+The final project earned **94.69/100**. The course awarded all 90 performance points at 59.44 ms and deducted 8.1 points for each doubling of latency. The five grading seeds were `3023111`, `20261209`, `4190414`, `300301302303` and `8826`.
+
+If the report earned 10/10, the performance score was 84.69/90, implying a grading latency of **93.63 ms** (`59.44 × 2^((90 − 84.69) / 8.1)`). That is 0.60 ms below the 94.231 ms mean measured on our own five seeds. By the time we tried the published seeds, the course Slurm partition had closed. The project author suspects the graders may have taken roughly three to five measurements and kept a favorable result. The grading announcement leaves the repeat count and selection rule unspecified.
+
 ## How latency came down
 
 | Decision | Measurement that motivated or validated it |
