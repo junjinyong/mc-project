@@ -18,7 +18,7 @@ Each column below averages four paired worker traces. Within each run we weight 
 
 ### How long the queue stayed deep at width 16
 
-Across the four release traces, 141–150 arrived requests were waiting for assignment at the peak. The queue held at least 64 for 171–231 ms of a 1.55 s run (11.0–14.9%). Its time average was 20.1–21.4 requests. Thus a wider batch could help at repeated peaks, while the measured dispatch-time saving was limited over the whole run. These traces describe the current release. Attributing the queue depth to earlier optimizations would require the same measurement on an earlier revision.
+Across the four traces of `b38deb8`, 141–150 arrived requests were waiting for assignment at the peak. The queue held at least 64 for 171–231 ms of a 1.55 s run (11.0–14.9%). Its time average was 20.1–21.4 requests. Thus a wider batch could help at repeated peaks, while the measured dispatch-time saving was limited over the whole run. Attributing the queue depth to earlier optimizations would require the same measurement on an earlier revision.
 
 | Trace job | Seed | Peak unassigned | Time with at least 64 (ms) | Share of elapsed time |
 | --- | ---: | ---: | ---: | ---: |

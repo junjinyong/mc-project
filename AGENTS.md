@@ -1,6 +1,8 @@
 # SNU Multicore Computing · Final Project
 
-Optimize online Phi-tiny-MoE-instruct inference on the course CPU/GPU cluster. Reply to the user in Korean and write all Markdown in English. The [project specification](docs/2026MC-Fall-Project.pdf) defines the workload and rules. Start with pp. 21–24 for the evaluator and pp. 29–35 for integrity, grading, submission and optimization ideas.
+The Fall 2026 project is complete. The submitted inference implementation is `f9dd0ba`, and `a42e97b` contains all ten submitted files, including the final report. [Project summary](README.md) · [Submission fingerprints](docs/validation/submission/files.sha256)
+
+Reply to the user in Korean and write all Markdown in English. The [project specification](docs/2026MC-Fall-Project.pdf) defines the workload and rules. Start with pp. 21–24 for the evaluator and pp. 29–35 for integrity, grading, submission and optimization ideas.
 
 Commit and push verified project milestones to GitHub as work progresses. Use branches when useful for experiments. Stage changes from the repository root with `git add .` and use one concise line for each commit message. Lecture PDFs under `docs/lecture-notes/` are local references excluded from Git.
 
@@ -39,7 +41,7 @@ Use the repository skill [mc-inference-experiment](.agents/skills/mc-inference-e
 3. Profile before every optimization. Start from the current implementation and identify where requests spend weighted latency under representative load. Record the measured bottleneck, a causal hypothesis and the observation that would refute it before changing code or tuning defaults. If the cause is unclear, narrow the profile first. After a verified gain, profile the new baseline.
 4. Build with `make` on a compute node. Use `NODES=1 GPUS_PER_NODE=1 ./run.sh -n 1 -v --seed 42` for a kernel check. The launcher defaults to two nodes, four GPUs per node and one rank per GPU. Test one change and compare outputs and unprofiled grading E2E with seed, request count, GPU/rank layout and warm-up fixed.
 5. Record commands, mismatches, timings and unsuccessful attempts. Check several seeds and the live time limit. [Profiling and course references](docs/inference-experiments.md)
-6. Put the best verified defaults in `run.sh` and reproduce with `./run.sh -v -n 1024`. Submit with `mc-submit` by December 9, 2026 at 08:59:59 AM. There is no grace day.
+6. Reproduce the verified defaults with `./run.sh -v -n 1024`. The last of the ten project files was submitted on December 8, 2026 at 23:13:44 KST, before the December 9 deadline of 08:59:59 KST.
 
 The user expects grading under the server's best operating conditions. Use the fastest repeatable five-seed baseline as a reference and retain all valid runs. A correct change can be adopted when same-node, same-seed pairs show a clear grading E2E gain, even if absolute timings drift or an occasional pair reverses. If baseline drift or disagreement between pairs is large enough to obscure the gain, repeat the comparison in reversed order before deciding.
 

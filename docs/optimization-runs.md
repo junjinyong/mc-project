@@ -2,7 +2,7 @@
 
 Use one MPI rank per RTX 3090, two nodes, 1,024 requests, validation on and warm-up off for full-workload comparisons. The fixed starting implementation is `40857b3`. Compact run records are in `obj/benchmarks/runs/<label>-*/result.json`; reproduce a row with `python3 docs/validation/benchmark.py run LABEL --nodes 2 --gpus 4 --seed SEED` after building its snapshot. Add `--batch 32` for rows marked 32/32, or the indicated cap for other settings. The benchmark tool uses 16/16 unless overridden.
 
-## Final default-launcher validation
+## November 25 default-launcher validation at `c0bf31f`
 
 The frozen implementation at `c0bf31f` was rebuilt on a compute node from its Git revision. All three runs used the same executable, two nodes with four GPUs each, one rank per GPU, caps 32/32, validation on and warm-up off. The held-out seed was drawn after freezing the inference changes and before running the final series. The component suite passed 20 GPU groups and four CPU fallback checks.
 
